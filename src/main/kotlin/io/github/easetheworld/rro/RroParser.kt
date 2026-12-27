@@ -156,6 +156,7 @@ private fun parseSegment(
         )
     }
 
+    // Enforce canonical token ordering by each token's earliest index in prop.values
     val canonicalTokens = resolvedTokenPairs
         .sortedBy { (_, vals) -> vals.minOf { indexByValue.getValue(it) } }
         .map { it.first }
@@ -206,6 +207,7 @@ fun parseOverlaySourceDir(
         )
     }
 
+    // Enforce canonical property ordering across `__` segments
     val actualOrder = propSelections.map { it.property.order }
     if (actualOrder != actualOrder.sorted()) {
         val canonicalSegmentOrder = segments.zip(propSelections)
@@ -250,6 +252,7 @@ fun discoverOverlays(
 
     val sourceSpecs = dirs.map { parseOverlaySourceDir(it, properties) }
 
+    // Detect duplicate overlay scopes (e.g. `region_overseas` and `region_usa_or_eur` coexisting)
     val scopeOwners = linkedMapOf<Set<String>, String>()
     for (source in sourceSpecs) {
         val scope = source.expandedTargets.map { canonicalTargetName(it) }.toSet()

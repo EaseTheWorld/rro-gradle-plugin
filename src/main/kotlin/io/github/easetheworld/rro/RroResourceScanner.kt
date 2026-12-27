@@ -56,7 +56,7 @@ internal fun extractFormatSpecifiers(text: String): Map<Int, String> = buildMap 
         if (rawConv == "%") continue
         val pos = match.groupValues[1].toIntOrNull() ?: nextSequentialPos++
         val normalizedConv = if (rawConv.length == 2 && rawConv[0].lowercaseChar() == 't') {
-            "t${rawConv[1]}"
+            "t${rawConv[1]}" // Preserve case of date/time suffix (%tY != %ty)
         } else {
             rawConv.lowercase()
         }
@@ -95,6 +95,9 @@ private fun extractScannedValue(type: String, elem: Element): ScannedResource.Va
     }
 }
 
+/**
+ * Shared Android `res/` directory walker used by [scanAndroidResDir] and [mergeAndroidResDirs].
+ */
 internal fun walkAndroidResDir(
     resDir: File,
     onValueElement: (folderName: String, qualifier: String, type: String, name: String, elem: Element) -> Unit,
@@ -207,6 +210,10 @@ fun mergeAndroidResDirs(orderedSourceDirs: List<File>, outRoot: File) {
     }
 }
 
+/**
+ * Resolves merged resources for a concrete target APK from all its contributing sources
+ * (broad shared group/`_or_` sources first, then specific single-target source overriding).
+ */
 internal fun resolveTargetMergedResources(
     target: RroTargetSpec,
     sourceResMaps: Map<RroSourceDirSpec, Map<RroResourceKey, ScannedResource>>
@@ -317,6 +324,11 @@ private fun checkCrossLayerCollisions(
     }
 }
 
+/**
+ * Detects redundant no-op overrides where a source sets a value identical to what would
+ * already be inherited from base or a broader/lower-layer overlay (excluding intentional
+ * collision resolutions where multiple lower-layer overlays conflict on that key).
+ */
 private fun checkRedundantOverrides(
     baseResources: Map<RroResourceKey, ScannedResource>,
     sourceSpecs: List<RroSourceDirSpec>,
@@ -338,6 +350,7 @@ private fun checkRedundantOverrides(
             var redundantOrigin: String? = null
 
             for (target in expandedTargets) {
+                // 1. Check broader shared source within the same target APK
                 val broaderSameTarget = target.sources
                     .filter { it.fanOutCount > source.fanOutCount && sourceResMaps[it]?.containsKey(key) == true }
                 if (broaderSameTarget.isNotEmpty()) {
@@ -357,6 +370,7 @@ private fun checkRedundantOverrides(
                     }
                 }
 
+                // 2. Check lower-layer active APKs for this target's conditions
                 val targetCondMap = target.conditions.associate { it.property.dirPrefix to it.value }
                 val lowerActive = targetSpecs.filter { other ->
                     other.layer < target.layer &&
@@ -414,6 +428,7 @@ fun verifyOverlays(
     val sourceScans = sourceSpecs.associateWith { scanAndroidResDir(it.resDir) }
     val sourceResMaps = sourceScans.mapValues { it.value.resources }
 
+    // 0a. Guard against placing resources in main res directories (which would bleed into EVERY RRO APK)
     for (mainResDir in mainResDirs) {
         if (scanAndroidResDir(mainResDir).resources.isNotEmpty()) {
             add(
@@ -423,6 +438,7 @@ fun verifyOverlays(
         }
     }
 
+    // 0b. Detect declared groups never referenced by any overlay directory
     val usedGroups = sourceSpecs.flatMapTo(linkedSetOf()) { it.referencedGroups }
     for (prop in properties) {
         for (dirAlias in prop.groups.keys) {
@@ -435,8 +451,10 @@ fun verifyOverlays(
         }
     }
 
+    // 1. Base & source integrity (duplicate keys, empty overlays, missing base, format specifiers)
     addAll(checkBaseAndSourceIntegrity(baseResDir, baseScan, sourceScans))
 
+    // 2. Merge each concrete target's contributing sources & check intra-target conflicts
     val targetMergedResources = linkedMapOf<RroTargetSpec, Map<RroResourceKey, MergedEntry>>()
     for (spec in targetSpecs) {
         val mergeResult = resolveTargetMergedResources(spec, sourceResMaps)
@@ -444,6 +462,9 @@ fun verifyOverlays(
         addAll(mergeResult.errors)
     }
 
+    // 3. Detect orthogonal same-layer collisions across all property combinations
     addAll(checkCrossLayerCollisions(properties, targetSpecs, targetMergedResources))
+
+    // 4. Detect redundant no-op overrides (identical to base or unambiguous parent/lower-layer value)
     addAll(checkRedundantOverrides(baseScan.resources, sourceSpecs, sourceResMaps, targetSpecs, targetMergedResources))
 }
