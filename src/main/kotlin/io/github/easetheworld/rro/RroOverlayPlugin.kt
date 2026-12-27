@@ -11,17 +11,20 @@ import org.gradle.api.Project
 import org.gradle.api.tasks.TaskProvider
 import java.io.File
 
+private const val DEFAULT_COMPILE_SDK = 36
+private const val DEFAULT_MIN_SDK = 29
+
 @RroDsl
 class RroOverlaysConfig(project: Project) {
     var targetPackage: String = ""
     var apkNamePrefix: String = project.name
     var baseResDir: File = project.file("base/src/main/res")
     var overlaysDir: File = project.file("overlays")
-    var compileSdk: Int = 37
-    var minSdk: Int = 37
-    var targetSdk: Int = 37
-    var versionCode: Int = 1
-    var versionName: String = "1.0"
+    var compileSdk: Int? = null
+    var minSdk: Int? = null
+    var targetSdk: Int? = null
+    var versionCode: Int? = null
+    var versionName: String? = null
 
     internal val properties = mutableListOf<RequiredSystemProperty>()
 
@@ -106,16 +109,22 @@ open class RroOverlaysExtension(private val project: Project) {
             }
         }
 
+        val resolvedCompileSdk = config.compileSdk ?: android.compileSdk ?: DEFAULT_COMPILE_SDK
+        val resolvedMinSdk = config.minSdk ?: android.defaultConfig.minSdk ?: DEFAULT_MIN_SDK
+        val resolvedTargetSdk = config.targetSdk ?: android.defaultConfig.targetSdk ?: resolvedCompileSdk
+        val resolvedVersionCode = config.versionCode ?: android.defaultConfig.versionCode ?: 1
+        val resolvedVersionName = config.versionName ?: android.defaultConfig.versionName ?: "1.0"
+
         android.apply {
             namespace = rroBasePackage
-            compileSdk = config.compileSdk
+            compileSdk = resolvedCompileSdk
             enableKotlin = false
 
             defaultConfig {
-                minSdk = config.minSdk
-                targetSdk = config.targetSdk
-                versionCode = config.versionCode
-                versionName = config.versionName
+                minSdk = resolvedMinSdk
+                targetSdk = resolvedTargetSdk
+                versionCode = resolvedVersionCode
+                versionName = resolvedVersionName
             }
 
             androidResources {

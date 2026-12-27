@@ -135,12 +135,13 @@ enum class Trim(override val propertyValue: String) : RroPropertyValue {
 rroOverlays.configure {
     targetPackage = "com.example.settings"
     apkNamePrefix = "SettingsRro"
-    // Optional overrides (shown with defaults):
+    // Optional overrides (omitted values respect existing `android { ... }` settings,
+    // falling back to the defaults below):
     // baseResDir = file("base/src/main/res")
     // overlaysDir = file("overlays")
-    // compileSdk = 37
-    // minSdk = 37
-    // targetSdk = 37
+    // compileSdk = 36
+    // minSdk = 29                // Android 10+ (supports multi-property AND & static RRO)
+    // targetSdk = compileSdk     // tracks compileSdk by default (AGP 9 convention)
     // versionCode = 1
     // versionName = "1.0"
 

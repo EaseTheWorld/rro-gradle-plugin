@@ -71,6 +71,19 @@ class RroOverlayPluginFunctionalTest {
             rootProject.name = "test-rro"
             """.trimIndent() + "\n"
         )
+        val androidBlock = if (includeCustomManifest) {
+            """
+            android {
+                compileSdk = $compileSdk
+                defaultConfig {
+                    minSdk = 30
+                }
+            }
+            """.trimIndent()
+        } else {
+            ""
+        }
+        val rroSdkLines = if (includeCustomManifest) "" else "compileSdk = $compileSdk"
         File(projectDir, "build.gradle.kts").writeText(
             """
             plugins {
@@ -81,12 +94,12 @@ class RroOverlayPluginFunctionalTest {
             enum class Region { KOR, USA, EUR }
             enum class Fuel { GASOLINE, EV, HEV }
 
+            $androidBlock
+
             rroOverlays.configure {
                 targetPackage = "com.example.targetapp"
                 apkNamePrefix = "SampleRro"
-                compileSdk = $compileSdk
-                minSdk = $compileSdk
-                targetSdk = $compileSdk
+                $rroSdkLines
 
                 requiredSystemProperty<Region>("persist.vendor.car.region", dirPrefix = "region") {
                     group("overseas", allExcept(Region.KOR))
