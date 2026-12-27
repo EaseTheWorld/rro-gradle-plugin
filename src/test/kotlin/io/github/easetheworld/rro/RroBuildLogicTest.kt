@@ -1193,4 +1193,39 @@ class RroBuildLogicTest {
         val bigText = bigMd.readText()
         assertTrue("Expected Matrix table skipped notice, got:\n$bigText", bigText.contains("Matrix table skipped: 531441"))
     }
+
+    @Test
+    fun `isValidAndroidPackageName validates multi-segment packages and framework android exception`() {
+        assertTrue(isValidAndroidPackageName("com.example.settings"))
+        assertTrue(isValidAndroidPackageName("com.oem_1.rro.framework"))
+        assertTrue(isValidAndroidPackageName("android", allowSingleSegment = true))
+
+        assertFalse(isValidAndroidPackageName("android", allowSingleSegment = false))
+        assertFalse(isValidAndroidPackageName(""))
+        assertFalse(isValidAndroidPackageName("com.example."))
+        assertFalse(isValidAndroidPackageName(".com.example"))
+        assertFalse(isValidAndroidPackageName("com..example"))
+        assertFalse(isValidAndroidPackageName("com.my-app.rro"))
+        assertFalse(isValidAndroidPackageName("com.123.app"))
+        assertFalse(isValidAndroidPackageName("com.example settings"))
+    }
+
+    @Test
+    fun `scanAndroidResDir wraps malformed XML errors with file path and line number`() {
+        val badRes = tempFolder.newFolder("bad_xml_res")
+        val badFile = File(badRes, "values/broken.xml").apply {
+            parentFile.mkdirs()
+            writeText("<resources>\n    <string name=\"x\">unclosed</bool>\n</resources>")
+        }
+
+        try {
+            scanAndroidResDir(badRes)
+            fail("Expected GradleException for malformed XML")
+        } catch (e: GradleException) {
+            val msg = e.message!!
+            assertTrue("Expected [RRO XML Parse Error], got: $msg", msg.contains("[RRO XML Parse Error]"))
+            assertTrue("Expected offending file path, got: $msg", msg.contains(badFile.name))
+            assertTrue("Expected line number ':2:', got: $msg", msg.contains(":2:"))
+        }
+    }
 }

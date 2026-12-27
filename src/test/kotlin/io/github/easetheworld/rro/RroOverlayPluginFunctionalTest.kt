@@ -78,6 +78,11 @@ class RroOverlayPluginFunctionalTest {
                 defaultConfig {
                     minSdk = 30
                 }
+                buildTypes {
+                    create("staging") {
+                        initWith(getByName("debug"))
+                    }
+                }
             }
             """.trimIndent()
         } else {
@@ -265,10 +270,13 @@ class RroOverlayPluginFunctionalTest {
         val cleanRebuild = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("clean", "packageAllRrosDebug")
+            .withArguments("clean", "packageAllRrosDebug", "generateRroMatrixReport", "generateOverlayConfig")
             .build()
 
         assertEquals(TaskOutcome.SUCCESS, cleanRebuild.task(":generateRroMainManifest")?.outcome)
+        assertEquals(TaskOutcome.FROM_CACHE, cleanRebuild.task(":verifyRroOverlays")?.outcome)
+        assertEquals(TaskOutcome.FROM_CACHE, cleanRebuild.task(":generateRroMatrixReport")?.outcome)
+        assertEquals(TaskOutcome.FROM_CACHE, cleanRebuild.task(":generateOverlayConfig")?.outcome)
         assertEquals(TaskOutcome.SUCCESS, cleanRebuild.task(":packageAllRrosDebug")?.outcome)
     }
 
@@ -284,11 +292,13 @@ class RroOverlayPluginFunctionalTest {
         val okRun = GradleRunner.create()
             .withProjectDir(projectDir)
             .withPluginClasspath()
-            .withArguments("packageAllRrosDebug", "--stacktrace")
+            .withArguments("packageAllRrosDebug", "packageAllRrosStaging", "--stacktrace")
             .build()
 
         assertEquals(TaskOutcome.SUCCESS, okRun.task(":packageAllRrosDebug")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, okRun.task(":packageAllRrosStaging")?.outcome)
         assertTrue(File(projectDir, "build/outputs/rro/debug/SampleRro_region_usa.apk").isFile)
+        assertTrue(File(projectDir, "build/outputs/rro/staging/SampleRro_region_usa.apk").isFile)
 
         // Introduce an unknown resource key not declared in base/src/main/res
         File(projectDir, "overlays/region_usa/res/values/rro.xml").writeText(

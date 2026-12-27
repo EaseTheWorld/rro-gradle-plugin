@@ -14,6 +14,15 @@ import java.io.File
 
 private const val DEFAULT_COMPILE_SDK = 36
 private const val DEFAULT_MIN_SDK = 29
+private const val OVERLAY_FLAVOR_DIMENSION = "overlay"
+private val androidPackageSegmentRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*$")
+
+internal fun isValidAndroidPackageName(pkg: String, allowSingleSegment: Boolean = false): Boolean {
+    if (pkg.isEmpty()) return false
+    val segments = pkg.split('.')
+    if (!allowSingleSegment && segments.size < 2) return false
+    return segments.all { androidPackageSegmentRegex.matches(it) }
+}
 
 @PublishedApi
 internal fun defaultDirPrefix(enumClass: Class<out Enum<*>>): String {
@@ -89,20 +98,18 @@ open class RroOverlaysExtension(private val project: Project) {
     internal fun resolvedOverlayPackagePrefix(): String =
         overlayPackagePrefix?.trim()?.takeIf { it.isNotEmpty() } ?: "${targetPackage.trim()}.rro"
 
-    internal fun schemaSignature(): String =
-        "${targetPackage.trim()}|${resolvedOverlayPackagePrefix()}|$apkNamePrefix|$properties"
-
     internal fun finalizeInto(android: ApplicationExtension): FinalizedRroState {
         val targetPkg = targetPackage.trim()
-        require(targetPkg.isNotEmpty() && targetPkg.none { it.isWhitespace() }) {
-            "[RRO Config Error] 'targetPackage' must be a non-empty Android package name without whitespace. " +
-                "Configure it inside the 'rroOverlays { ... }' block."
+        require(isValidAndroidPackageName(targetPkg, allowSingleSegment = targetPkg == "android")) {
+            "[RRO Config Error] 'targetPackage' ('$targetPkg') must be a valid Android package name " +
+                "(e.g. 'com.example.settings' or 'android'). Configure it inside the 'rroOverlays { ... }' block."
         }
         targetPackage = targetPkg
 
         val rroBasePackage = resolvedOverlayPackagePrefix()
-        require(rroBasePackage.none { it.isWhitespace() }) {
-            "[RRO Config Error] 'overlayPackagePrefix' must not contain whitespace: '$rroBasePackage'"
+        require(isValidAndroidPackageName(rroBasePackage)) {
+            "[RRO Config Error] 'overlayPackagePrefix' ('$rroBasePackage') must be a valid multi-segment " +
+                "Android package name (e.g. 'com.example.settings.rro')."
         }
         val validatedBaseResDirs = baseResDirs.map { dir ->
             require(dir.isDirectory) {
@@ -112,7 +119,7 @@ open class RroOverlaysExtension(private val project: Project) {
         }.distinctBy { it.canonicalFile }
         baseResDirs = validatedBaseResDirs
 
-        val (sourceSpecs, targetSpecs) = discoverOverlays(
+        val (_, targetSpecs) = discoverOverlays(
             overlaysRoot = overlaysDir,
             properties = properties,
             rroBasePackage = rroBasePackage
@@ -127,8 +134,13 @@ open class RroOverlaysExtension(private val project: Project) {
         }
 
         val mainResDirs = android.sourceSets.getByName("main").res.directories.map { project.file(it) }
-        val packageTasksByBuildType = registerRroTasks(sourceSpecs, targetSpecs, mainResDirs)
         configureAndroidExtension(android, rroBasePackage, targetSpecs)
+        val packageTasksByBuildType = registerRroTasks(
+            buildTypeNames = android.buildTypes.names.toList(),
+            rroBasePackage = rroBasePackage,
+            targetSpecs = targetSpecs,
+            mainResDirs = mainResDirs
+        )
         return FinalizedRroState(
             targetSpecByFlavor = targetSpecs.associateBy { it.flavorName },
             packageTasksByBuildType = packageTasksByBuildType
@@ -184,11 +196,13 @@ open class RroOverlaysExtension(private val project: Project) {
 
             configureSigningAndBuildTypes(this)
 
-            flavorDimensions += "overlay"
+            if (OVERLAY_FLAVOR_DIMENSION !in flavorDimensions) {
+                flavorDimensions += OVERLAY_FLAVOR_DIMENSION
+            }
             productFlavors {
                 targetSpecs.forEach { spec ->
                     create(spec.flavorName) {
-                        dimension = "overlay"
+                        dimension = OVERLAY_FLAVOR_DIMENSION
                         applicationId = spec.applicationId
                         manifestPlaceholders["rroTargetPackage"] = targetPackage
                         manifestPlaceholders["rroPriority"] = spec.priority.toString()
@@ -235,11 +249,11 @@ open class RroOverlaysExtension(private val project: Project) {
         }
 
         android.buildTypes {
-            getByName("debug") {
+            findByName("debug")?.apply {
                 isDebuggable = false
                 isMinifyEnabled = false
             }
-            getByName("release") {
+            findByName("release")?.apply {
                 isMinifyEnabled = false
                 if (platformStorePath != null) {
                     signingConfig = android.signingConfigs.getByName("platform")
@@ -251,8 +265,11 @@ open class RroOverlaysExtension(private val project: Project) {
     }
 
     internal fun configureVariant(variant: ApplicationVariant, state: FinalizedRroState) {
-        val flavorName = variant.flavorName ?: return
-        val spec = state.targetSpecByFlavor[flavorName] ?: return
+        val overlayFlavorName = variant.productFlavors
+            .firstOrNull { (dimension, _) -> dimension == OVERLAY_FLAVOR_DIMENSION }
+            ?.second
+            ?: return
+        val spec = state.targetSpecByFlavor[overlayFlavorName] ?: return
 
         if (spec.sources.size == 1) {
             variant.sources.res?.addStaticSourceDirectory(spec.sources.single().resDir.path)
@@ -269,12 +286,20 @@ open class RroOverlaysExtension(private val project: Project) {
         }
 
         val buildType = variant.buildType ?: return
+        val extraFlavorTokens = variant.productFlavors
+            .filter { (dimension, _) -> dimension != OVERLAY_FLAVOR_DIMENSION }
+            .map { (_, flavor) -> flavor }
+        val outputTargetName = if (extraFlavorTokens.isEmpty()) {
+            spec.targetName
+        } else {
+            (extraFlavorTokens + spec.targetName).joinToString("_")
+        }
         val apkDirProvider = variant.artifacts.get(SingleArtifact.APK)
         val artifactsLoader = variant.artifacts.getBuiltArtifactsLoader()
         state.packageTasksByBuildType[buildType]?.configure {
             apkInputs.add(
                 project.objects.newInstance(RroApkInput::class.java).apply {
-                    targetName.set(spec.targetName)
+                    targetName.set(outputTargetName)
                     layer.set(spec.layer)
                     priority.set(spec.priority)
                     requiredPropNames.set(spec.requiredPropNames)
@@ -287,12 +312,30 @@ open class RroOverlaysExtension(private val project: Project) {
         }
     }
 
+    private fun toPropertySpecInputs(props: List<RequiredSystemProperty>): List<RroPropertySpecInput> =
+        props.map { prop ->
+            project.objects.newInstance(RroPropertySpecInput::class.java).apply {
+                dirPrefix.set(prop.dirPrefix)
+                name.set(prop.name)
+                order.set(prop.order)
+                values.set(prop.values.map { "${it.dirToken}=${it.propertyValue}" })
+                groups.set(prop.groups.mapValues { (_, members) -> members.joinToString(",") { it.dirToken } })
+            }
+        }
+
+    private fun toOrderedResDirInputs(dirs: List<File>): List<OrderedResDirInput> =
+        dirs.map { dir ->
+            project.objects.newInstance(OrderedResDirInput::class.java).apply {
+                resDir.set(dir)
+            }
+        }
+
     private fun registerRroTasks(
-        sourceSpecs: List<RroSourceDirSpec>,
+        buildTypeNames: List<String>,
+        rroBasePackage: String,
         targetSpecs: List<RroTargetSpec>,
         mainResDirs: List<File>
     ): Map<String, TaskProvider<PackageRroApksTask>> {
-        val schemaSig = schemaSignature()
         val declaredProperties = properties.toList()
         val resolvedBaseResDirs = baseResDirs.toList()
         val resolvedOverlaysDir = overlaysDir
@@ -300,101 +343,49 @@ open class RroOverlaysExtension(private val project: Project) {
         val modulePath = project.path
         val buildDirectory = project.layout.buildDirectory
 
-        val verifyRroOverlays = project.tasks.register("verifyRroOverlays") {
+        val verifyRroOverlays = project.tasks.register("verifyRroOverlays", VerifyRroOverlaysTask::class.java) {
             group = "rro"
             description = "Validates RRO schema, unused groups, main res hygiene, base parity, duplicates, format specifiers, no-ops, and collisions."
-
-            val markerOutput = buildDirectory.file("reports/rro/verify.ok")
-            inputs.property("rroSchema", schemaSig)
-            inputs.property("baseResDirCount", resolvedBaseResDirs.size)
-            inputs.dir(resolvedOverlaysDir)
-            resolvedBaseResDirs.forEachIndexed { index, dir ->
-                inputs.dir(dir).withPropertyName("baseResDir_$index")
-            }
-            mainResDirs.filter { it.exists() }.forEachIndexed { index, dir ->
-                inputs.dir(dir).withPropertyName("mainResDir_$index")
-            }
-            outputs.file(markerOutput)
-
-            doLast {
-                val errors = verifyOverlays(
-                    properties = declaredProperties,
-                    baseResDirs = resolvedBaseResDirs,
-                    sourceSpecs = sourceSpecs,
-                    targetSpecs = targetSpecs,
-                    mainResDirs = mainResDirs
-                )
-                if (errors.isNotEmpty()) {
-                    throw GradleException(
-                        "RRO overlay verification failed with ${errors.size} error(s):\n" +
-                            errors.joinToString("\n") { "  - $it" }
-                    )
-                }
-                val baseNote = if (resolvedBaseResDirs.isEmpty()) {
-                    " (base parity checks skipped: no baseResDirs configured)"
-                } else {
-                    " against ${resolvedBaseResDirs.size} base res dir(s)"
-                }
-                val summary = "[verifyRroOverlays] OK: Verified ${sourceSpecs.size} overlay directory(ies) -> " +
-                    "${targetSpecs.size} concrete APK(s) across ${countAllConfigurations(declaredProperties)} configurations" +
-                    "$baseNote with 0 errors."
-                markerOutput.get().asFile.apply {
-                    parentFile.mkdirs()
-                    writeText("$summary\n", Charsets.UTF_8)
-                }
-                logger.lifecycle(summary)
-            }
+            this.rroBasePackage.set(rroBasePackage)
+            this.properties.set(toPropertySpecInputs(declaredProperties))
+            this.overlaysDir.set(resolvedOverlaysDir)
+            this.baseResDirs.set(toOrderedResDirInputs(resolvedBaseResDirs))
+            this.mainResDirs.from(mainResDirs)
+            this.outputMarkerFile.set(buildDirectory.file("reports/rro/verify.ok"))
         }
 
-        project.tasks.register("generateRroMatrixReport") {
+        project.tasks.register("generateRroMatrixReport", GenerateRroMatrixReportTask::class.java) {
             group = "rro"
             description = "Simulates all active property configurations and writes Markdown resolution matrix report."
             dependsOn(verifyRroOverlays)
-
-            val mdOutput = buildDirectory.file("reports/rro/rro-matrix.md")
-            inputs.property("rroSchema", schemaSig)
-            inputs.property("baseResDirCount", resolvedBaseResDirs.size)
-            inputs.dir(resolvedOverlaysDir)
-            resolvedBaseResDirs.forEachIndexed { index, dir ->
-                inputs.dir(dir).withPropertyName("baseResDir_$index")
-            }
-            outputs.file(mdOutput)
-
-            doLast {
-                val mdFile = mdOutput.get().asFile
-                writeRroMatrixReport(
-                    properties = declaredProperties,
-                    baseResDirs = resolvedBaseResDirs,
-                    sourceSpecs = sourceSpecs,
-                    targetSpecs = targetSpecs,
-                    mdFile = mdFile
-                )
-                logger.lifecycle("[generateRroMatrixReport] Generated: ${mdFile.path}")
-            }
+            this.rroBasePackage.set(rroBasePackage)
+            this.properties.set(toPropertySpecInputs(declaredProperties))
+            this.overlaysDir.set(resolvedOverlaysDir)
+            this.baseResDirs.set(toOrderedResDirInputs(resolvedBaseResDirs))
+            this.outputMarkdown.set(buildDirectory.file("reports/rro/rro-matrix.md"))
         }
 
-        project.tasks.register("generateOverlayConfig") {
+        project.tasks.register("generateOverlayConfig", GenerateOverlayConfigTask::class.java) {
             group = "rro"
             description = "Generates priority-ordered Android 11+ OverlayConfig config.xml."
             dependsOn(verifyRroOverlays)
-
-            val configXmlOut = buildDirectory.file("outputs/rro/aosp/config.xml")
-            inputs.property("rroSchema", schemaSig)
-            inputs.dir(resolvedOverlaysDir)
-            outputs.file(configXmlOut)
-
-            doLast {
-                val xmlFile = configXmlOut.get().asFile
-                writeOverlayConfigXml(
-                    projectPath = modulePath,
-                    targetSpecs = targetSpecs,
-                    configXmlFile = xmlFile
-                )
-                logger.lifecycle("[generateOverlayConfig] Generated: ${xmlFile.path}")
-            }
+            this.projectPath.set(modulePath)
+            this.entries.set(
+                targetSpecs.map { spec ->
+                    project.objects.newInstance(RroOverlayConfigEntry::class.java).apply {
+                        targetName.set(spec.targetName)
+                        applicationId.set(spec.applicationId)
+                        layer.set(spec.layer)
+                        priority.set(spec.priority)
+                        requiredPropNames.set(spec.requiredPropNames)
+                        requiredPropValues.set(spec.requiredPropValues)
+                    }
+                }
+            )
+            this.outputXml.set(buildDirectory.file("outputs/rro/aosp/config.xml"))
         }
 
-        val packageTasksByBuildType = listOf("debug", "release").associateWith { buildType ->
+        val packageTasksByBuildType = buildTypeNames.associateWith { buildType ->
             val buildTypeCap = buildType.replaceFirstChar { it.uppercaseChar() }
             project.tasks.register("packageAllRros$buildTypeCap", PackageRroApksTask::class.java) {
                 group = "rro"
