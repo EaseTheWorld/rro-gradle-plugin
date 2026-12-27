@@ -135,11 +135,18 @@ enum class Trim(override val propertyValue: String) : RroPropertyValue {
 rroOverlays.configure {
     targetPackage = "com.example.settings"
     apkNamePrefix = "SettingsRro"
+    // Optional target base res/ directories (0, 1, or N).
+    // Omit to skip base-parity checks (e.g. for `targetPackage = "android"` or prebuilt APKs).
+    // When multiple directories are listed, later directories override earlier ones.
+    baseResDirs(
+        file("base/src/main/res")
+        // file("../core-ui/src/main/res"),
+        // file("../app/src/main/res"),
+    )
     // Optional overrides (omitted values respect existing `android { ... }` settings,
     // falling back to the defaults below):
     // overlayPackagePrefix = "$targetPackage.rro" // override e.g. for targetPackage = "android"
     // generateManifest = true    // auto-generates manifest when src/main/AndroidManifest.xml is absent
-    // baseResDir = file("base/src/main/res")
     // overlaysDir = file("overlays")
     // compileSdk = 36
     // minSdk = 29                // Android 10+ (supports multi-property AND & static RRO)
@@ -227,12 +234,12 @@ When preloading RRO APKs onto a system/product/vendor partition that includes `/
 3. **`[Unused Group]`** — flags declared `group(...)` aliases never referenced by any overlay directory.
 4. **`[Main Res Contamination]`** — ensures module main `res/` directories remain empty so resources never bleed into every RRO APK.
 5. **`[Empty Overlay]`** — rejects overlay directories with no resources.
-6. **`[Duplicate Resource in Base]` / `[Duplicate Resource in Overlay]`** — catches duplicate keys across XML files in the same directory.
-7. **`[Missing Base Resource]`** — verifies every overlaid resource exists in `baseResDir` with matching type.
-8. **`[Format Specifier Mismatch]`** — checks `<string>` formatter placeholders (`%s`, `%1$d`, `%tY`, ignoring `%%` and `formatted="false"`) against base strings.
+6. **`[Duplicate Resource in Base]` / `[Duplicate Resource in Overlay]`** — catches duplicate keys across XML files within the same directory (across multiple `baseResDirs`, later directories override earlier ones).
+7. **`[Missing Base Resource]`** — verifies every overlaid resource exists in `baseResDirs` with matching type (skipped when `baseResDirs` is omitted).
+8. **`[Format Specifier Mismatch]`** — checks `<string>` formatter placeholders (`%s`, `%1$d`, `%tY`, ignoring `%%` and `formatted="false"`) against effective base strings (skipped when `baseResDirs` is omitted).
 9. **`[Intra-Target Collision]`** — detects conflicting values from equally specific shared overlays feeding the same target APK.
 10. **`[Overlay Collision]`** — simulates every property combination and requires an explicit higher-layer resolution overlay when multiple same-layer APKs override the same key.
-11. **`[Redundant Override]`** — detects no-op overrides whose value already matches base or an unambiguous inherited layer.
+11. **`[Redundant Override]`** — detects no-op overrides whose value already matches an unambiguous inherited layer or (when `baseResDirs` is configured) base.
 
 ## License
 

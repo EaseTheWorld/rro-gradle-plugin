@@ -34,6 +34,11 @@ internal data class ScanResult(
     val duplicates: Set<RroResourceKey>
 )
 
+internal data class BaseScanResult(
+    val resources: Map<RroResourceKey, ScannedResource>,
+    val duplicatesByDir: List<Pair<File, Set<RroResourceKey>>>
+)
+
 internal data class MergedEntry(
     val resource: ScannedResource,
     val originDir: String
@@ -184,6 +189,24 @@ internal fun scanAndroidResDir(resDir: File): ScanResult {
 }
 
 /**
+ * Scans zero or more target base `res/` directories in order.
+ * Duplicate keys within a single directory are reported in [BaseScanResult.duplicatesByDir],
+ * while later directories override earlier ones (matching Android library-to-app merge precedence).
+ */
+internal fun scanBaseResDirs(baseResDirs: List<File>): BaseScanResult {
+    val merged = linkedMapOf<RroResourceKey, ScannedResource>()
+    val duplicatesByDir = mutableListOf<Pair<File, Set<RroResourceKey>>>()
+    for (dir in baseResDirs) {
+        val scan = scanAndroidResDir(dir)
+        if (scan.duplicates.isNotEmpty()) {
+            duplicatesByDir += dir to scan.duplicates
+        }
+        merged.putAll(scan.resources)
+    }
+    return BaseScanResult(merged, duplicatesByDir)
+}
+
+/**
  * Merges multiple `res/` directories (ordered broad group/`_or_` -> specific) into [outRoot].
  * Overwrites both XML value entries and file resources cleanly even when extensions change
  * (e.g. `ic_badge.png` overridden by `ic_badge.xml`).
@@ -282,14 +305,18 @@ internal fun resolveTargetMergedResources(
 }
 
 private fun checkBaseAndSourceIntegrity(
-    baseResDir: File,
-    baseScan: ScanResult,
+    baseResDirs: List<File>,
+    baseScan: BaseScanResult,
     sourceScans: Map<RroSourceDirSpec, ScanResult>
 ): List<String> = buildList {
-    val baseResourceIds = baseScan.resources.keys.mapTo(hashSetOf()) { it.baseId }
+    val hasBase = baseResDirs.isNotEmpty()
+    val baseResourceIds = if (hasBase) baseScan.resources.keys.mapTo(hashSetOf()) { it.baseId } else emptySet()
+    val baseDirsLabel = baseResDirs.joinToString(", ") { it.path }
 
-    for (dupKey in baseScan.duplicates) {
-        add("[Duplicate Resource in Base] Base resources (${baseResDir.path}) define '$dupKey' multiple times.")
+    for ((baseDir, dupKeys) in baseScan.duplicatesByDir) {
+        for (dupKey in dupKeys) {
+            add("[Duplicate Resource in Base] Base resources (${baseDir.path}) define '$dupKey' multiple times.")
+        }
     }
 
     for ((source, scan) in sourceScans) {
@@ -299,11 +326,12 @@ private fun checkBaseAndSourceIntegrity(
         if (scan.resources.isEmpty()) {
             add("[Empty Overlay] '${source.dirName}' defines no resources under ${source.resDir}.")
         }
+        if (!hasBase) continue
         for ((key, res) in scan.resources) {
             if (key.baseId !in baseResourceIds) {
                 add(
                     "[Missing Base Resource] Overlay '${source.dirName}' overrides '$key', " +
-                        "but '${key.baseId}' does not exist in base resources (${baseResDir.path})."
+                        "but '${key.baseId}' does not exist in base resources ($baseDirsLabel)."
                 )
                 continue
             }
@@ -461,21 +489,25 @@ private fun checkRedundantOverrides(
  */
 internal fun verifyOverlays(
     properties: List<RequiredSystemProperty>,
-    baseResDir: File,
+    baseResDirs: List<File>,
     sourceSpecs: List<RroSourceDirSpec>,
     targetSpecs: List<RroTargetSpec>,
     mainResDirs: List<File> = emptyList()
 ): List<String> = buildList {
-    val baseScan = scanAndroidResDir(baseResDir)
+    val baseScan = scanBaseResDirs(baseResDirs)
     val sourceScans = sourceSpecs.associateWith { scanAndroidResDir(it.resDir) }
     val sourceResMaps = sourceScans.mapValues { it.value.resources }
 
     // 0a. Guard against placing resources in main res directories (which would bleed into EVERY RRO APK)
     for (mainResDir in mainResDirs) {
         if (scanAndroidResDir(mainResDir).resources.isNotEmpty()) {
+            val baseHint = if (baseResDirs.isNotEmpty()) {
+                "place base defaults in ${baseResDirs.joinToString(", ") { "'${it.path}'" }} and overrides under the configured overlays directory."
+            } else {
+                "place overrides under the configured overlays directory."
+            }
             add(
-                "[Main Res Contamination] Module main res directory (${mainResDir.path}) must not contain resources; " +
-                    "place base defaults in '${baseResDir.path}' and overrides under the configured overlays directory."
+                "[Main Res Contamination] Module main res directory (${mainResDir.path}) must not contain resources; $baseHint"
             )
         }
     }
@@ -493,8 +525,8 @@ internal fun verifyOverlays(
         }
     }
 
-    // 1. Base & source integrity (duplicate keys, empty overlays, missing base, format specifiers)
-    addAll(checkBaseAndSourceIntegrity(baseResDir, baseScan, sourceScans))
+    // 1. Base & source integrity (duplicate keys, empty overlays, and when baseResDirs is provided: missing base & format specifiers)
+    addAll(checkBaseAndSourceIntegrity(baseResDirs, baseScan, sourceScans))
 
     // 2. Merge each concrete target's contributing sources & check intra-target conflicts
     val targetMergedResources = linkedMapOf<RroTargetSpec, Map<RroResourceKey, MergedEntry>>()

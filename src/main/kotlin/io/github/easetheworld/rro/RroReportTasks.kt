@@ -16,18 +16,21 @@ private fun escapeXmlAttr(text: String): String = text
 
 internal fun writeRroMatrixReport(
     properties: List<RequiredSystemProperty>,
-    baseResDir: File,
+    baseResDirs: List<File>,
     sourceSpecs: List<RroSourceDirSpec>,
     targetSpecs: List<RroTargetSpec>,
     mdFile: File
 ) {
-    val baseResources = scanAndroidResDir(baseResDir).resources
+    val baseResources = scanBaseResDirs(baseResDirs).resources
     val sourceResMaps = sourceSpecs.associateWith { scanAndroidResDir(it.resDir).resources }
     val targetMergedResources = targetSpecs.associateWith { spec ->
         resolveTargetMergedResources(spec, sourceResMaps).merged
     }
 
-    val trackedKeys = (baseResources.keys + targetMergedResources.values.flatMap { it.keys })
+    // Track only keys overridden by at least one overlay so pointing baseResDirs at full app modules
+    // does not flood the matrix with hundreds of unrelated non-overlaid resources.
+    val trackedKeys = targetMergedResources.values
+        .flatMapTo(linkedSetOf()) { it.keys }
         .sortedWith(compareBy<RroResourceKey> { it.type }.thenBy { it.name }.thenBy { it.qualifier })
 
     val ambiguousNames = trackedKeys.groupBy { it.name }.filterValues { it.size > 1 }.keys
@@ -64,6 +67,8 @@ internal fun writeRroMatrixReport(
                 val winningEntry = activeSpecs.mapNotNull { targetMergedResources[it]?.get(key) }.lastOrNull()
                 if (winningEntry != null) {
                     "**${escapeMdCell(winningEntry.resource.displayValue)}** _(${winningEntry.originDir})_"
+                } else if (baseResDirs.isEmpty()) {
+                    "_(base)_"
                 } else {
                     escapeMdCell(baseResources[key]?.displayValue ?: "")
                 }

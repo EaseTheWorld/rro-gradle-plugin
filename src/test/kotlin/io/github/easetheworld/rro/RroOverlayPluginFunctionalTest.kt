@@ -84,6 +84,11 @@ class RroOverlayPluginFunctionalTest {
             ""
         }
         val rroSdkLines = if (includeCustomManifest) "" else "compileSdk = $compileSdk"
+        val baseResConfigLine = if (includeCustomManifest) {
+            """baseResDirs(file("base/src/main/res"))"""
+        } else {
+            """baseResDirs(file("base-core/src/main/res"), file("base-app/src/main/res"))"""
+        }
         File(projectDir, "build.gradle.kts").writeText(
             """
             plugins {
@@ -99,6 +104,7 @@ class RroOverlayPluginFunctionalTest {
             rroOverlays.configure {
                 targetPackage = "com.example.targetapp"
                 apkNamePrefix = "SampleRro"
+                $baseResConfigLine
                 $rroSdkLines
 
                 requiredSystemProperty<Region>("persist.vendor.car.region", dirPrefix = "region") {
@@ -126,17 +132,36 @@ class RroOverlayPluginFunctionalTest {
                     """.trimIndent() + "\n"
                 )
             }
-        }
-
-        File(projectDir, "base/src/main/res/values").apply { mkdirs() }.let {
-            File(it, "rro_base.xml").writeText(
-                """
-                <resources>
-                    <bool name="rro_hipass">true</bool>
-                    <string name="rro_port">N/A</string>
-                </resources>
-                """.trimIndent() + "\n"
-            )
+            File(projectDir, "base/src/main/res/values").apply { mkdirs() }.let {
+                File(it, "rro_base.xml").writeText(
+                    """
+                    <resources>
+                        <bool name="rro_hipass">true</bool>
+                        <string name="rro_port">N/A</string>
+                    </resources>
+                    """.trimIndent() + "\n"
+                )
+            }
+        } else {
+            File(projectDir, "base-core/src/main/res/values").apply { mkdirs() }.let {
+                File(it, "rro_core.xml").writeText(
+                    """
+                    <resources>
+                        <bool name="rro_hipass">true</bool>
+                        <string name="rro_port">CORE-DEFAULT</string>
+                    </resources>
+                    """.trimIndent() + "\n"
+                )
+            }
+            File(projectDir, "base-app/src/main/res/values").apply { mkdirs() }.let {
+                File(it, "rro_app.xml").writeText(
+                    """
+                    <resources>
+                        <string name="rro_port">N/A</string>
+                    </resources>
+                    """.trimIndent() + "\n"
+                )
+            }
         }
 
         File(projectDir, "overlays/region_overseas/res/values").apply { mkdirs() }.let {
@@ -256,5 +281,81 @@ class RroOverlayPluginFunctionalTest {
             "Expected [Missing Base Resource] failure, got:\n${failRun.output}",
             failRun.output.contains("[Missing Base Resource]")
         )
+    }
+
+    @Test
+    fun `framework RRO without baseResDirs builds APKs, matrix report, and OverlayConfig cleanly`() {
+        val sdkDir = resolveAndroidSdkDir()
+        Assume.assumeNotNull("Skipping TestKit Android build: Android SDK not found", sdkDir)
+        val compileSdk = resolveInstalledCompileSdk(sdkDir!!)
+
+        val projectDir = tempFolder.newFolder("rro-no-base")
+        File(projectDir, "local.properties").outputStream().use { out ->
+            java.util.Properties().apply { setProperty("sdk.dir", sdkDir.absolutePath) }.store(out, null)
+        }
+        File(projectDir, "gradle.properties").writeText(
+            """
+            org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+            org.gradle.configuration-cache=true
+            org.gradle.caching=true
+            """.trimIndent() + "\n"
+        )
+        File(projectDir, "settings.gradle.kts").writeText(
+            """
+            pluginManagement {
+                repositories {
+                    google()
+                    mavenCentral()
+                    gradlePluginPortal()
+                }
+            }
+            dependencyResolutionManagement {
+                repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+                repositories {
+                    google()
+                    mavenCentral()
+                }
+            }
+            rootProject.name = "framework-rro"
+            """.trimIndent() + "\n"
+        )
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            plugins {
+                id("com.android.application")
+                id("io.github.easetheworld.rro-overlay")
+            }
+
+            enum class Region { KOR, USA, EUR }
+
+            rroOverlays.configure {
+                targetPackage = "android"
+                overlayPackagePrefix = "com.oem.rro.framework"
+                apkNamePrefix = "FrameworkRro"
+                compileSdk = $compileSdk
+
+                requiredSystemProperty<Region>("persist.vendor.car.region", dirPrefix = "region")
+            }
+            """.trimIndent() + "\n"
+        )
+        File(projectDir, "overlays/region_usa/res/values").apply { mkdirs() }.let {
+            File(it, "rro.xml").writeText("""<resources><bool name="config_enableAutoPowerModes">true</bool></resources>""")
+        }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("packageAllRrosDebug", "generateRroMatrixReport", "generateOverlayConfig", "check", "--stacktrace")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":verifyRroOverlays")?.outcome)
+        assertEquals(TaskOutcome.SUCCESS, result.task(":packageAllRrosDebug")?.outcome)
+        assertTrue(
+            "Expected skipped base parity note in log, got:\n${result.output}",
+            result.output.contains("base parity checks skipped")
+        )
+        assertTrue(File(projectDir, "build/outputs/rro/debug/FrameworkRro_region_usa.apk").isFile)
+        assertTrue(File(projectDir, "build/reports/rro/rro-matrix.md").readText().contains("_(base)_"))
+        assertTrue(File(projectDir, "build/outputs/rro/aosp/config.xml").readText().contains("""package="com.oem.rro.framework.region_usa""""))
     }
 }

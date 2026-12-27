@@ -19,7 +19,17 @@ class RroOverlaysConfig(project: Project) {
     var targetPackage: String = ""
     var overlayPackagePrefix: String? = null
     var apkNamePrefix: String = project.name
-    var baseResDir: File = project.file("base/src/main/res")
+    /**
+     * Optional target base `res/` directories used for base-parity verification
+     * (`[Missing Base Resource]`, `[Format Specifier Mismatch]`, base `[Redundant Override]`,
+     * and base values in `generateRroMatrixReport`).
+     *
+     * Leave empty to skip base-parity checks (e.g. when targeting `android` framework resources
+     * or a prebuilt APK whose resource sources are not in this repository).
+     * When multiple directories are provided, later directories override earlier ones
+     * (matching Android library-to-app resource merge precedence).
+     */
+    var baseResDirs: List<File> = emptyList()
     var overlaysDir: File = project.file("overlays")
     var generateManifest: Boolean? = null
     var compileSdk: Int? = null
@@ -27,6 +37,14 @@ class RroOverlaysConfig(project: Project) {
     var targetSdk: Int? = null
     var versionCode: Int? = null
     var versionName: String? = null
+
+    fun baseResDirs(vararg dirs: File) {
+        baseResDirs = baseResDirs + dirs
+    }
+
+    fun baseResDirs(dirs: Iterable<File>) {
+        baseResDirs = baseResDirs + dirs
+    }
 
     internal val properties = mutableListOf<RequiredSystemProperty>()
 
@@ -75,9 +93,13 @@ open class RroOverlaysExtension(private val project: Project) {
         require(rroBasePackage.none { it.isWhitespace() }) {
             "[RRO Config Error] 'overlayPackagePrefix' must not contain whitespace: '$rroBasePackage'"
         }
-        require(config.baseResDir.isDirectory) {
-            "[RRO Config Error] Base resource directory not found: ${config.baseResDir.path}"
-        }
+        val validatedBaseResDirs = config.baseResDirs.map { dir ->
+            require(dir.isDirectory) {
+                "[RRO Config Error] Base resource directory not found: ${dir.path}"
+            }
+            dir
+        }.distinctBy { it.canonicalFile }
+        config.baseResDirs = validatedBaseResDirs
 
         val (sourceSpecs, targetSpecs) = discoverOverlays(
             overlaysRoot = config.overlaysDir,
@@ -271,7 +293,7 @@ open class RroOverlaysExtension(private val project: Project) {
     ): Map<String, TaskProvider<PackageRroApksTask>> {
         val schemaSig = config.schemaSignature()
         val properties = config.properties.toList()
-        val baseResDir = config.baseResDir
+        val baseResDirs = config.baseResDirs.toList()
         val overlaysDir = config.overlaysDir
         val apkNamePrefixValue = config.apkNamePrefix
         val modulePath = project.path
@@ -283,15 +305,20 @@ open class RroOverlaysExtension(private val project: Project) {
 
             val markerOutput = buildDirectory.file("reports/rro/verify.ok")
             inputs.property("rroSchema", schemaSig)
+            inputs.property("baseResDirCount", baseResDirs.size)
             inputs.dir(overlaysDir)
-            inputs.dir(baseResDir)
-            mainResDirs.filter { it.exists() }.forEach { inputs.dir(it) }
+            baseResDirs.forEachIndexed { index, dir ->
+                inputs.dir(dir).withPropertyName("baseResDir_$index")
+            }
+            mainResDirs.filter { it.exists() }.forEachIndexed { index, dir ->
+                inputs.dir(dir).withPropertyName("mainResDir_$index")
+            }
             outputs.file(markerOutput)
 
             doLast {
                 val errors = verifyOverlays(
                     properties = properties,
-                    baseResDir = baseResDir,
+                    baseResDirs = baseResDirs,
                     sourceSpecs = sourceSpecs,
                     targetSpecs = targetSpecs,
                     mainResDirs = mainResDirs
@@ -302,8 +329,14 @@ open class RroOverlaysExtension(private val project: Project) {
                             errors.joinToString("\n") { "  - $it" }
                     )
                 }
+                val baseNote = if (baseResDirs.isEmpty()) {
+                    " (base parity checks skipped: no baseResDirs configured)"
+                } else {
+                    " against ${baseResDirs.size} base res dir(s)"
+                }
                 val summary = "[verifyRroOverlays] OK: Verified ${sourceSpecs.size} overlay directory(ies) -> " +
-                    "${targetSpecs.size} concrete APK(s) across ${countAllConfigurations(properties)} configurations with 0 errors."
+                    "${targetSpecs.size} concrete APK(s) across ${countAllConfigurations(properties)} configurations" +
+                    "$baseNote with 0 errors."
                 markerOutput.get().asFile.apply {
                     parentFile.mkdirs()
                     writeText("$summary\n", Charsets.UTF_8)
@@ -319,15 +352,18 @@ open class RroOverlaysExtension(private val project: Project) {
 
             val mdOutput = buildDirectory.file("reports/rro/rro-matrix.md")
             inputs.property("rroSchema", schemaSig)
+            inputs.property("baseResDirCount", baseResDirs.size)
             inputs.dir(overlaysDir)
-            inputs.dir(baseResDir)
+            baseResDirs.forEachIndexed { index, dir ->
+                inputs.dir(dir).withPropertyName("baseResDir_$index")
+            }
             outputs.file(mdOutput)
 
             doLast {
                 val mdFile = mdOutput.get().asFile
                 writeRroMatrixReport(
                     properties = properties,
-                    baseResDir = baseResDir,
+                    baseResDirs = baseResDirs,
                     sourceSpecs = sourceSpecs,
                     targetSpecs = targetSpecs,
                     mdFile = mdFile
