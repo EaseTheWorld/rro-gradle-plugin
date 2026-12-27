@@ -21,6 +21,9 @@ private enum class CustomTrim(override val propertyValue: String) : RroPropertyV
     GT_LINE("gt-line"),
     RS_PRO("RS.Pro")
 }
+private enum class DriveMode { NORMAL, SPORT }
+private enum class HUDType { BASIC, AR }
+private enum class RegionV2 { KOR, USA }
 
 class RroBuildLogicTest {
 
@@ -1090,5 +1093,104 @@ class RroBuildLogicTest {
         val mdText = mdFile.readText()
         assertTrue("Expected _(base)_ placeholder when baseResDirs is empty", mdText.contains("_(base)_"))
         assertTrue(mdText.contains("**false** _(region_overseas)_"))
+    }
+
+    @Test
+    fun `defaultDirPrefix converts PascalCase and acronym enum names to snake_case`() {
+        assertEquals("test_steering", defaultDirPrefix(TestSteering::class.java))
+        assertEquals("drive_mode", defaultDirPrefix(DriveMode::class.java))
+        assertEquals("hud_type", defaultDirPrefix(HUDType::class.java))
+        assertEquals("region_v2", defaultDirPrefix(RegionV2::class.java))
+    }
+
+    @Test
+    fun `verifyOverlays includes source file paths, type mismatch diagnostics, and typo suggestions`() {
+        val baseRes = tempFolder.newFolder("base_res_hints")
+        File(baseRes, "values").apply { mkdirs() }.let {
+            File(it, "rro_base.xml").writeText(
+                """
+                <resources>
+                    <bool name="rro_hipass">true</bool>
+                    <string name="rro_range">Max %d km</string>
+                </resources>
+                """.trimIndent()
+            )
+        }
+        val overlays = tempFolder.newFolder("overlays_hints")
+        val usaValues = File(overlays, "region_usa/res/values").apply { mkdirs() }
+        val flagsXml = File(usaValues, "flags_custom.xml").apply {
+            writeText(
+                """
+                <resources>
+                    <string name="rro_hipass">wrong_type</string>
+                    <bool name="rro_hipas">false</bool>
+                    <string name="rro_range">Max %s miles</string>
+                </resources>
+                """.trimIndent()
+            )
+        }
+
+        val (sources, targets) = discoverOverlays(overlays, baseProperties, "com.example.rro")
+        val errors = verifyOverlays(baseProperties, listOf(baseRes), sources, targets)
+
+        val typeErr = errors.firstOrNull { it.contains("string/rro_hipass") }
+        assertTrue("Expected type mismatch hint and file path, got: $errors", typeErr != null && typeErr.contains("Type mismatch: base defines 'bool/rro_hipass'") && typeErr.contains(flagsXml.name))
+
+        val typoErr = errors.firstOrNull { it.contains("'bool/rro_hipas'") }
+        assertTrue("Expected typo suggestion and file path, got: $errors", typoErr != null && typoErr.contains("Did you mean 'bool/rro_hipass'?") && typoErr.contains(flagsXml.name))
+
+        val fmtErr = errors.firstOrNull { it.contains("[Format Specifier Mismatch]") }
+        assertTrue("Expected file path in format specifier mismatch, got: $errors", fmtErr != null && fmtErr.contains(flagsXml.name))
+    }
+
+    @Test
+    fun `discoverOverlays collects all folder naming errors in one report`() {
+        val root = tempFolder.newFolder("overlays_multi_parse_errors")
+        createOverlayDir(root, "Region_USA", "<resources><bool name=\"a\">true</bool></resources>")
+        createOverlayDir(root, "fuel_ev__region_usa", "<resources><bool name=\"a\">true</bool></resources>")
+        createOverlayDir(root, "unknown_foo", "<resources><bool name=\"a\">true</bool></resources>")
+
+        try {
+            discoverOverlays(root, baseProperties, "com.example.rro")
+            fail("Expected aggregated GradleException for multiple invalid overlay directories")
+        } catch (e: GradleException) {
+            val msg = e.message!!
+            assertTrue("Expected count of 3 errors, got:\n$msg", msg.contains("failed with 3 error(s)"))
+            assertTrue(msg.contains("Region_USA"))
+            assertTrue(msg.contains("fuel_ev__region_usa"))
+            assertTrue(msg.contains("unknown_foo"))
+        }
+    }
+
+    @Test
+    fun `writeRroMatrixReport prunes unreferenced properties and guards against huge active matrices`() {
+        val baseRes = tempFolder.newFolder("base_res_prune")
+        File(baseRes, "values").apply { mkdirs() }.let {
+            File(it, "base.xml").writeText("<resources><string name=\"rro_label\">base</string></resources>")
+        }
+
+        // Only region is referenced -> steering & fuel omitted from matrix dimensions (3 rows instead of 18)
+        val overlays = tempFolder.newFolder("overlays_prune")
+        createOverlayDir(overlays, "region_usa", "<resources><string name=\"rro_label\">usa</string></resources>")
+        val (sources, targets) = discoverOverlays(overlays, baseProperties, "com.example.rro")
+        val prunedMd = File(tempFolder.root, "pruned_matrix.md")
+        writeRroMatrixReport(baseProperties, listOf(baseRes), sources, targets, prunedMd)
+        val prunedText = prunedMd.readText()
+        assertTrue("Expected 3 Active Configurations header, got:\n$prunedText", prunedText.contains("3 Active Configurations"))
+        assertTrue("Expected omitted note mentioning steering and fuel, got:\n$prunedText", prunedText.contains("`steering`, `fuel`"))
+
+        // 12 active properties (3^12 = 531,441 > 4096) -> safely skips table instead of OOM
+        val manyProps = (0 until 12).map { i ->
+            RequiredSystemProperty("prop$i", "persist.vendor.car.prop$i", listOf(spec("A"), spec("B"), spec("C")), order = i)
+        }
+        val bigOverlays = tempFolder.newFolder("overlays_huge_matrix")
+        for (i in 0 until 12) {
+            createOverlayDir(bigOverlays, "prop${i}_b", "<resources><string name=\"rro_k$i\">v$i</string></resources>")
+        }
+        val (bigSrc, bigTgt) = discoverOverlays(bigOverlays, manyProps, "com.example.rro")
+        val bigMd = File(tempFolder.root, "huge_matrix.md")
+        writeRroMatrixReport(manyProps, emptyList(), bigSrc, bigTgt, bigMd)
+        val bigText = bigMd.readText()
+        assertTrue("Expected Matrix table skipped notice, got:\n$bigText", bigText.contains("Matrix table skipped: 531441"))
     }
 }

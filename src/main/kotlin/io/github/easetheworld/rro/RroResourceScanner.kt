@@ -31,12 +31,13 @@ internal sealed interface ScannedResource {
 
 internal data class ScanResult(
     val resources: Map<RroResourceKey, ScannedResource>,
-    val duplicates: Set<RroResourceKey>
+    val sourceFiles: Map<RroResourceKey, File>,
+    val duplicates: Map<RroResourceKey, List<File>>
 )
 
 internal data class BaseScanResult(
     val resources: Map<RroResourceKey, ScannedResource>,
-    val duplicatesByDir: List<Pair<File, Set<RroResourceKey>>>
+    val duplicatesByDir: List<Pair<File, Map<RroResourceKey, List<File>>>>
 )
 
 internal data class MergedEntry(
@@ -128,7 +129,7 @@ private fun extractScannedValue(type: String, elem: Element): ScannedResource.Va
  */
 internal fun walkAndroidResDir(
     resDir: File,
-    onValueElement: (folderName: String, qualifier: String, type: String, name: String, elem: Element) -> Unit,
+    onValueElement: (folderName: String, qualifier: String, type: String, name: String, elem: Element, file: File) -> Unit,
     onResourceFile: (folderName: String, resType: String, qualifier: String, resName: String, file: File) -> Unit,
     onValuesRootElement: (folderName: String, root: Element) -> Unit = { _, _ -> }
 ) {
@@ -153,7 +154,7 @@ internal fun walkAndroidResDir(
                     if (name.isEmpty()) continue
                     val type = if (elem.tagName == "item") elem.getAttribute("type").trim() else elem.tagName
                     if (type.isEmpty()) continue
-                    onValueElement(folderName, qualifier, type, name, elem)
+                    onValueElement(folderName, qualifier, type, name, elem, xmlFile)
                 }
             }
         } else {
@@ -173,19 +174,25 @@ internal fun walkAndroidResDir(
 
 internal fun scanAndroidResDir(resDir: File): ScanResult {
     val result = linkedMapOf<RroResourceKey, ScannedResource>()
-    val duplicates = linkedSetOf<RroResourceKey>()
+    val sourceFiles = linkedMapOf<RroResourceKey, File>()
+    val duplicates = linkedMapOf<RroResourceKey, MutableList<File>>()
+    fun record(key: RroResourceKey, value: ScannedResource, file: File) {
+        val previousFile = sourceFiles.put(key, file)
+        if (result.put(key, value) != null && previousFile != null) {
+            val files = duplicates.getOrPut(key) { mutableListOf(previousFile) }
+            files += file
+        }
+    }
     walkAndroidResDir(
         resDir = resDir,
-        onValueElement = { _, qualifier, type, name, elem ->
-            val key = RroResourceKey(type, name, qualifier)
-            if (result.put(key, extractScannedValue(type, elem)) != null) duplicates += key
+        onValueElement = { _, qualifier, type, name, elem, file ->
+            record(RroResourceKey(type, name, qualifier), extractScannedValue(type, elem), file)
         },
         onResourceFile = { folderName, resType, qualifier, resName, file ->
-            val key = RroResourceKey(resType, resName, qualifier)
-            if (result.put(key, ScannedResource.FileRef("res/$folderName/${file.name}")) != null) duplicates += key
+            record(RroResourceKey(resType, resName, qualifier), ScannedResource.FileRef("res/$folderName/${file.name}"), file)
         }
     )
-    return ScanResult(result, duplicates)
+    return ScanResult(result, sourceFiles, duplicates)
 }
 
 /**
@@ -195,7 +202,7 @@ internal fun scanAndroidResDir(resDir: File): ScanResult {
  */
 internal fun scanBaseResDirs(baseResDirs: List<File>): BaseScanResult {
     val merged = linkedMapOf<RroResourceKey, ScannedResource>()
-    val duplicatesByDir = mutableListOf<Pair<File, Set<RroResourceKey>>>()
+    val duplicatesByDir = mutableListOf<Pair<File, Map<RroResourceKey, List<File>>>>()
     for (dir in baseResDirs) {
         val scan = scanAndroidResDir(dir)
         if (scan.duplicates.isNotEmpty()) {
@@ -221,7 +228,7 @@ internal fun mergeAndroidResDirs(orderedSourceDirs: List<File>, outRoot: File) {
     for (resDir in orderedSourceDirs) {
         walkAndroidResDir(
             resDir = resDir,
-            onValueElement = { folderName, _, type, name, elem ->
+            onValueElement = { folderName, _, type, name, elem, _ ->
                 mergedValuesByFolder.getOrPut(folderName) { linkedMapOf() }["$type/$name"] = elem
             },
             onResourceFile = { folderName, _, _, resName, file ->
@@ -304,6 +311,42 @@ internal fun resolveTargetMergedResources(
     return MergeResult(merged, errors)
 }
 
+private fun levenshteinDistance(a: String, b: String): Int {
+    if (a == b) return 0
+    if (a.isEmpty()) return b.length
+    if (b.isEmpty()) return a.length
+    var prev = IntArray(b.length + 1) { it }
+    var curr = IntArray(b.length + 1)
+    for (i in 1..a.length) {
+        curr[0] = i
+        val ca = a[i - 1]
+        for (j in 1..b.length) {
+            val cost = if (ca == b[j - 1]) 0 else 1
+            curr[j] = minOf(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+        }
+        val tmp = prev
+        prev = curr
+        curr = tmp
+    }
+    return prev[b.length]
+}
+
+private fun findSimilarBaseNames(name: String, candidates: Collection<String>): List<String> {
+    val maxDistance = when {
+        name.length <= 4 -> 1
+        name.length <= 8 -> 2
+        else -> 3
+    }
+    return candidates.asSequence()
+        .filter { kotlin.math.abs(it.length - name.length) <= maxDistance }
+        .map { it to levenshteinDistance(name, it) }
+        .filter { (_, dist) -> dist in 1..maxDistance }
+        .sortedWith(compareBy<Pair<String, Int>> { it.second }.thenBy { it.first })
+        .take(3)
+        .map { it.first }
+        .toList()
+}
+
 private fun checkBaseAndSourceIntegrity(
     baseResDirs: List<File>,
     baseScan: BaseScanResult,
@@ -311,27 +354,55 @@ private fun checkBaseAndSourceIntegrity(
 ): List<String> = buildList {
     val hasBase = baseResDirs.isNotEmpty()
     val baseResourceIds = if (hasBase) baseScan.resources.keys.mapTo(hashSetOf()) { it.baseId } else emptySet()
+    val baseTypesByName = if (hasBase) {
+        baseScan.resources.keys.groupBy({ it.name }, { it.type }).mapValues { (_, types) -> types.toSortedSet() }
+    } else {
+        emptyMap()
+    }
+    val baseNamesByType = if (hasBase) {
+        baseScan.resources.keys.groupBy({ it.type }, { it.name }).mapValues { (_, names) -> names.toSet() }
+    } else {
+        emptyMap()
+    }
     val baseDirsLabel = baseResDirs.joinToString(", ") { it.path }
 
-    for ((baseDir, dupKeys) in baseScan.duplicatesByDir) {
-        for (dupKey in dupKeys) {
-            add("[Duplicate Resource in Base] Base resources (${baseDir.path}) define '$dupKey' multiple times.")
+    for ((baseDir, dupFilesByKey) in baseScan.duplicatesByDir) {
+        for ((dupKey, files) in dupFilesByKey) {
+            val filesLabel = files.distinct().joinToString(", ") { it.path }
+            add("[Duplicate Resource in Base] Base resources (${baseDir.path}) define '$dupKey' multiple times ($filesLabel).")
         }
     }
 
     for ((source, scan) in sourceScans) {
-        for (dupKey in scan.duplicates) {
-            add("[Duplicate Resource in Overlay] Overlay '${source.dirName}' defines '$dupKey' multiple times.")
+        for ((dupKey, files) in scan.duplicates) {
+            val filesLabel = files.distinct().joinToString(", ") { it.path }
+            add("[Duplicate Resource in Overlay] Overlay '${source.dirName}' defines '$dupKey' multiple times ($filesLabel).")
         }
         if (scan.resources.isEmpty()) {
             add("[Empty Overlay] '${source.dirName}' defines no resources under ${source.resDir}.")
         }
         if (!hasBase) continue
         for ((key, res) in scan.resources) {
+            val loc = scan.sourceFiles[key]?.let { " (at ${it.path})" } ?: ""
             if (key.baseId !in baseResourceIds) {
+                val otherTypes = baseTypesByName[key.name].orEmpty()
+                val hint = when {
+                    otherTypes.isNotEmpty() -> {
+                        val actual = otherTypes.joinToString(", ") { "'$it/${key.name}'" }
+                        " Type mismatch: base defines $actual."
+                    }
+                    else -> {
+                        val suggestions = findSimilarBaseNames(key.name, baseNamesByType[key.type].orEmpty())
+                        if (suggestions.isNotEmpty()) {
+                            " Did you mean ${suggestions.joinToString(" or ") { "'${key.type}/$it'" }}?"
+                        } else {
+                            ""
+                        }
+                    }
+                }
                 add(
-                    "[Missing Base Resource] Overlay '${source.dirName}' overrides '$key', " +
-                        "but '${key.baseId}' does not exist in base resources ($baseDirsLabel)."
+                    "[Missing Base Resource] Overlay '${source.dirName}' overrides '$key'$loc, " +
+                        "but '${key.baseId}' does not exist in base resources ($baseDirsLabel).$hint"
                 )
                 continue
             }
@@ -342,7 +413,7 @@ private fun checkBaseAndSourceIntegrity(
                     val overlaySpecifiers = if (res.isFormattedString) extractFormatSpecifiers(res.comparableValue) else emptyMap()
                     if (baseSpecifiers != overlaySpecifiers) {
                         add(
-                            "[Format Specifier Mismatch] Overlay '${source.dirName}' overrides '$key' with " +
+                            "[Format Specifier Mismatch] Overlay '${source.dirName}' overrides '$key'$loc with " +
                                 "format specifiers $overlaySpecifiers, but base expects $baseSpecifiers."
                         )
                     }
@@ -455,6 +526,7 @@ private fun findUnambiguousInheritedOrigin(
 private fun checkRedundantOverrides(
     baseResources: Map<RroResourceKey, ScannedResource>,
     sourceSpecs: List<RroSourceDirSpec>,
+    sourceScans: Map<RroSourceDirSpec, ScanResult>,
     sourceResMaps: Map<RroSourceDirSpec, Map<RroResourceKey, ScannedResource>>,
     targetSpecs: List<RroTargetSpec>,
     targetMergedResources: Map<RroTargetSpec, Map<RroResourceKey, MergedEntry>>
@@ -464,6 +536,7 @@ private fun checkRedundantOverrides(
     for (source in sourceSpecs) {
         val expandedTargets = source.expandedTargets.mapNotNull { targetByName[canonicalTargetName(it)] }
         if (expandedTargets.isEmpty()) continue
+        val sourceFiles = sourceScans[source]?.sourceFiles.orEmpty()
 
         for ((key, res) in sourceResMaps[source].orEmpty()) {
             if (res is ScannedResource.FileRef) continue
@@ -474,8 +547,9 @@ private fun checkRedundantOverrides(
                 )
             }
             if (origins.all { it != null }) {
+                val loc = sourceFiles[key]?.let { " (at ${it.path})" } ?: ""
                 add(
-                    "[Redundant Override] Overlay '${source.dirName}' sets '$key' to '${res.displayValue}', " +
+                    "[Redundant Override] Overlay '${source.dirName}' sets '$key'$loc to '${res.displayValue}', " +
                         "which is already identical to '${origins.last()}'. Remove the duplicate entry."
                 )
             }
@@ -500,14 +574,17 @@ internal fun verifyOverlays(
 
     // 0a. Guard against placing resources in main res directories (which would bleed into EVERY RRO APK)
     for (mainResDir in mainResDirs) {
-        if (scanAndroidResDir(mainResDir).resources.isNotEmpty()) {
+        val mainScan = scanAndroidResDir(mainResDir)
+        if (mainScan.resources.isNotEmpty()) {
+            val sampleFiles = mainScan.sourceFiles.values.distinct().take(3).joinToString(", ") { it.path }
             val baseHint = if (baseResDirs.isNotEmpty()) {
                 "place base defaults in ${baseResDirs.joinToString(", ") { "'${it.path}'" }} and overrides under the configured overlays directory."
             } else {
                 "place overrides under the configured overlays directory."
             }
             add(
-                "[Main Res Contamination] Module main res directory (${mainResDir.path}) must not contain resources; $baseHint"
+                "[Main Res Contamination] Module main res directory (${mainResDir.path}) must not contain resources " +
+                    "(found in: $sampleFiles); $baseHint"
             )
         }
     }
@@ -540,5 +617,5 @@ internal fun verifyOverlays(
     addAll(checkCrossLayerCollisions(properties, targetSpecs, targetMergedResources))
 
     // 4. Detect redundant no-op overrides (identical to base or unambiguous parent/lower-layer value)
-    addAll(checkRedundantOverrides(baseScan.resources, sourceSpecs, sourceResMaps, targetSpecs, targetMergedResources))
+    addAll(checkRedundantOverrides(baseScan.resources, sourceSpecs, sourceScans, sourceResMaps, targetSpecs, targetMergedResources))
 }

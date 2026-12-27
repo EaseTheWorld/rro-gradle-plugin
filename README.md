@@ -132,7 +132,7 @@ enum class Trim(override val propertyValue: String) : RroPropertyValue {
     GT_LINE("gt-line")
 }
 
-rroOverlays.configure {
+rroOverlays {
     targetPackage = "com.example.settings"
     apkNamePrefix = "SettingsRro"
     // Optional target base res/ directories (0, 1, or N).
@@ -143,7 +143,7 @@ rroOverlays.configure {
         // file("../core-ui/src/main/res"),
         // file("../app/src/main/res"),
     )
-    // Optional overrides (omitted values respect existing `android { ... }` settings,
+    // Optional overrides (omitted values respect existing `android { ... }` settings regardless of block order,
     // falling back to the defaults below):
     // overlayPackagePrefix = "$targetPackage.rro" // override e.g. for targetPackage = "android"
     // generateManifest = true    // auto-generates manifest when src/main/AndroidManifest.xml is absent
@@ -154,13 +154,14 @@ rroOverlays.configure {
     // versionCode = 1
     // versionName = "1.0"
 
-    requiredSystemProperty<Steering>("persist.vendor.car.steering", dirPrefix = "steering")
+    // dirPrefix defaults to snake_case of the enum name (e.g. DriveMode -> "drive_mode"); pass dirPrefix = "..." to override.
+    requiredSystemProperty<Steering>("persist.vendor.car.steering")
 
-    requiredSystemProperty<Region>("persist.vendor.car.region", dirPrefix = "region") {
+    requiredSystemProperty<Region>("persist.vendor.car.region") {
         group("overseas", allExcept(Region.KOR))
     }
 
-    requiredSystemProperty<Fuel>("persist.vendor.car.fuel", dirPrefix = "fuel") {
+    requiredSystemProperty<Fuel>("persist.vendor.car.fuel") {
         val electrified = group("electrified", allExcept(Fuel.GASOLINE))
         // Set algebra is also supported:
         // group("ev_only_subset", electrified - Fuel.HEV)
@@ -229,17 +230,17 @@ When preloading RRO APKs onto a system/product/vendor partition that includes `/
 
 ## Build-Time Verification Checks
 
-1. **Schema & Naming Validation** — lowercase dirs, `[a-z]`-prefixed non-`test` `dirPrefix`, canonical property/token order, valid tokens/groups.
+1. **Schema & Naming Validation** — lowercase dirs, `[a-z]`-prefixed non-`test` `dirPrefix`, canonical property/token order, valid tokens/groups (aggregates all folder errors in a single report).
 2. **`[Duplicate Overlay Scope]`** — prevents two folders (e.g. `region_overseas` and `region_usa_or_eur`) from targeting the exact same APK set.
 3. **`[Unused Group]`** — flags declared `group(...)` aliases never referenced by any overlay directory.
 4. **`[Main Res Contamination]`** — ensures module main `res/` directories remain empty so resources never bleed into every RRO APK.
 5. **`[Empty Overlay]`** — rejects overlay directories with no resources.
-6. **`[Duplicate Resource in Base]` / `[Duplicate Resource in Overlay]`** — catches duplicate keys across XML files within the same directory (across multiple `baseResDirs`, later directories override earlier ones).
-7. **`[Missing Base Resource]`** — verifies every overlaid resource exists in `baseResDirs` with matching type (skipped when `baseResDirs` is omitted).
-8. **`[Format Specifier Mismatch]`** — checks `<string>` formatter placeholders (`%s`, `%1$d`, `%tY`, ignoring `%%` and `formatted="false"`) against effective base strings (skipped when `baseResDirs` is omitted).
+6. **`[Duplicate Resource in Base]` / `[Duplicate Resource in Overlay]`** — catches duplicate keys across XML files within the same directory (with file paths; across multiple `baseResDirs`, later directories override earlier ones).
+7. **`[Missing Base Resource]`** — verifies every overlaid resource exists in `baseResDirs` with matching type, reporting source file path, type-mismatch diagnostics, and typo suggestions (skipped when `baseResDirs` is omitted).
+8. **`[Format Specifier Mismatch]`** — checks `<string>` formatter placeholders (`%s`, `%1$d`, `%tY`, ignoring `%%` and `formatted="false"`) against effective base strings with source file paths (skipped when `baseResDirs` is omitted).
 9. **`[Intra-Target Collision]`** — detects conflicting values from equally specific shared overlays feeding the same target APK.
 10. **`[Overlay Collision]`** — simulates every property combination and requires an explicit higher-layer resolution overlay when multiple same-layer APKs override the same key.
-11. **`[Redundant Override]`** — detects no-op overrides whose value already matches an unambiguous inherited layer or (when `baseResDirs` is configured) base.
+11. **`[Redundant Override]`** — detects no-op overrides (with source file paths) whose value already matches an unambiguous inherited layer or (when `baseResDirs` is configured) base.
 
 ## License
 

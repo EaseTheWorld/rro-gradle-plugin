@@ -89,29 +89,49 @@ class RroOverlayPluginFunctionalTest {
         } else {
             """baseResDirs(file("base-core/src/main/res"), file("base-app/src/main/res"))"""
         }
-        File(projectDir, "build.gradle.kts").writeText(
+        val pluginsBlock = if (includeCustomManifest) {
+            // Also verify plugin order independence (rro-overlay applied BEFORE com.android.application)
+            """
+            plugins {
+                id("io.github.easetheworld.rro-overlay")
+                id("com.android.application")
+            }
+            """.trimIndent()
+        } else {
             """
             plugins {
                 id("com.android.application")
                 id("io.github.easetheworld.rro-overlay")
             }
-
-            enum class Region { KOR, USA, EUR }
-            enum class Fuel { GASOLINE, EV, HEV }
-
-            $androidBlock
-
-            rroOverlays.configure {
+            """.trimIndent()
+        }
+        val rroBlock = """
+            rroOverlays {
                 targetPackage = "com.example.targetapp"
                 apkNamePrefix = "SampleRro"
                 $baseResConfigLine
                 $rroSdkLines
 
-                requiredSystemProperty<Region>("persist.vendor.car.region", dirPrefix = "region") {
+                requiredSystemProperty<Region>("persist.vendor.car.region") {
                     group("overseas", allExcept(Region.KOR))
                 }
-                requiredSystemProperty<Fuel>("persist.vendor.car.fuel", dirPrefix = "fuel")
+                requiredSystemProperty<Fuel>("persist.vendor.car.fuel")
             }
+        """.trimIndent()
+        // For includeCustomManifest, intentionally place rroOverlays {} ABOVE android {} to verify finalizeDsl order independence
+        val configBlocks = if (includeCustomManifest) {
+            "$rroBlock\n\n$androidBlock"
+        } else {
+            "$androidBlock\n\n$rroBlock"
+        }
+        File(projectDir, "build.gradle.kts").writeText(
+            """
+            $pluginsBlock
+
+            enum class Region { KOR, USA, EUR }
+            enum class Fuel { GASOLINE, EV, HEV }
+
+            $configBlocks
             """.trimIndent() + "\n"
         )
 
@@ -203,6 +223,10 @@ class RroOverlayPluginFunctionalTest {
         assertEquals(TaskOutcome.SUCCESS, firstRun.task(":packageAllRrosDebug")?.outcome)
         assertEquals(TaskOutcome.SUCCESS, firstRun.task(":generateRroMatrixReport")?.outcome)
         assertEquals(TaskOutcome.SUCCESS, firstRun.task(":generateOverlayConfig")?.outcome)
+        assertTrue(
+            "Expected Built-in Kotlin to stay disabled (no compile*Kotlin tasks), got tasks: ${firstRun.tasks.map { it.path }}",
+            firstRun.tasks.none { it.path.contains("Kotlin") }
+        )
         assertTrue("Expected Configuration Cache stored", firstRun.output.contains("Configuration cache entry stored"))
 
         val apkDir = File(projectDir, "build/outputs/rro/debug")
@@ -278,8 +302,8 @@ class RroOverlayPluginFunctionalTest {
             .buildAndFail()
 
         assertTrue(
-            "Expected [Missing Base Resource] failure, got:\n${failRun.output}",
-            failRun.output.contains("[Missing Base Resource]")
+            "Expected [Missing Base Resource] failure with file path, got:\n${failRun.output}",
+            failRun.output.contains("[Missing Base Resource]") && failRun.output.contains("rro.xml")
         )
     }
 
@@ -326,19 +350,20 @@ class RroOverlayPluginFunctionalTest {
                 id("io.github.easetheworld.rro-overlay")
             }
 
-            enum class Region { KOR, USA, EUR }
+            enum class DriveMode { NORMAL, SPORT }
 
-            rroOverlays.configure {
+            rroOverlays {
                 targetPackage = "android"
                 overlayPackagePrefix = "com.oem.rro.framework"
                 apkNamePrefix = "FrameworkRro"
                 compileSdk = $compileSdk
 
-                requiredSystemProperty<Region>("persist.vendor.car.region", dirPrefix = "region")
+                // dirPrefix defaults to snake_case of enum name ("drive_mode")
+                requiredSystemProperty<DriveMode>("persist.vendor.car.drive_mode")
             }
             """.trimIndent() + "\n"
         )
-        File(projectDir, "overlays/region_usa/res/values").apply { mkdirs() }.let {
+        File(projectDir, "overlays/drive_mode_sport/res/values").apply { mkdirs() }.let {
             File(it, "rro.xml").writeText("""<resources><bool name="config_enableAutoPowerModes">true</bool></resources>""")
         }
 
@@ -354,8 +379,8 @@ class RroOverlayPluginFunctionalTest {
             "Expected skipped base parity note in log, got:\n${result.output}",
             result.output.contains("base parity checks skipped")
         )
-        assertTrue(File(projectDir, "build/outputs/rro/debug/FrameworkRro_region_usa.apk").isFile)
+        assertTrue(File(projectDir, "build/outputs/rro/debug/FrameworkRro_drive_mode_sport.apk").isFile)
         assertTrue(File(projectDir, "build/reports/rro/rro-matrix.md").readText().contains("_(base)_"))
-        assertTrue(File(projectDir, "build/outputs/rro/aosp/config.xml").readText().contains("""package="com.oem.rro.framework.region_usa""""))
+        assertTrue(File(projectDir, "build/outputs/rro/aosp/config.xml").readText().contains("""package="com.oem.rro.framework.drive_mode_sport""""))
     }
 }

@@ -250,7 +250,15 @@ internal fun discoverOverlays(
         ?.sortedBy { it.name }
         ?: emptyList()
 
-    val sourceSpecs = dirs.map { parseOverlaySourceDir(it, properties) }
+    val parseErrors = mutableListOf<String>()
+    val sourceSpecs = mutableListOf<RroSourceDirSpec>()
+    for (dir in dirs) {
+        try {
+            sourceSpecs += parseOverlaySourceDir(dir, properties)
+        } catch (e: GradleException) {
+            parseErrors += e.message ?: "[RRO Schema Error] Invalid overlay directory '${dir.name}'."
+        }
+    }
 
     // Detect duplicate overlay scopes (e.g. `region_overseas` and `region_usa_or_eur` coexisting)
     val scopeOwners = linkedMapOf<Set<String>, String>()
@@ -258,11 +266,19 @@ internal fun discoverOverlays(
         val scope = source.expandedTargets.map { canonicalTargetName(it) }.toSet()
         val existingOwner = scopeOwners.putIfAbsent(scope, source.dirName)
         if (existingOwner != null) {
-            throw GradleException(
-                "[Duplicate Overlay Scope] Overlays '$existingOwner' and '${source.dirName}' expand to the exact same " +
-                    "target APK set (${scope.sorted()}). Consolidate them into a single overlay directory."
-            )
+            parseErrors += "[Duplicate Overlay Scope] Overlays '$existingOwner' and '${source.dirName}' expand to the exact same " +
+                "target APK set (${scope.sorted()}). Consolidate them into a single overlay directory."
         }
+    }
+
+    if (parseErrors.isNotEmpty()) {
+        if (parseErrors.size == 1) {
+            throw GradleException(parseErrors.single())
+        }
+        throw GradleException(
+            "RRO overlay discovery failed with ${parseErrors.size} error(s):\n" +
+                parseErrors.joinToString("\n") { "  - $it" }
+        )
     }
 
     val targetsByName = linkedMapOf<String, Pair<List<RroCondition>, MutableList<RroSourceDirSpec>>>()

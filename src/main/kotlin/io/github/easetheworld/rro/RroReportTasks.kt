@@ -2,6 +2,8 @@ package io.github.easetheworld.rro
 
 import java.io.File
 
+private const val MAX_MATRIX_ROWS = 4_096L
+
 private fun escapeMdCell(text: String): String =
     text.replace("|", "\\|").replace(Regex("\\r?\\n"), " ")
 
@@ -34,10 +36,25 @@ internal fun writeRroMatrixReport(
         .sortedWith(compareBy<RroResourceKey> { it.type }.thenBy { it.name }.thenBy { it.qualifier })
 
     val ambiguousNames = trackedKeys.groupBy { it.name }.filterValues { it.size > 1 }.keys
-    val allConfigs = generateAllConfigurations(properties)
+    val referencedPrefixes = targetSpecs.flatMapTo(hashSetOf()) { spec ->
+        spec.conditions.map { it.property.dirPrefix }
+    }
+    val activeProperties = properties.filter { it.dirPrefix in referencedPrefixes }
+    val unreferencedProperties = properties.filter { it.dirPrefix !in referencedPrefixes }
+    val activeConfigCount = countAllConfigurations(activeProperties)
+    val totalSchemaConfigCount = countAllConfigurations(properties)
+
     val md = buildString {
-        appendLine("# Conditional RRO Resolution Matrix (${allConfigs.size} Configurations)")
+        appendLine("# Conditional RRO Resolution Matrix ($activeConfigCount Active Configurations)")
         appendLine()
+        if (unreferencedProperties.isNotEmpty()) {
+            val omittedLabel = unreferencedProperties.joinToString(", ") { "`${it.dirPrefix}`" }
+            appendLine(
+                "> Properties without any overlay directories are omitted from matrix dimensions ($omittedLabel; " +
+                    "$totalSchemaConfigCount total schema combinations)."
+            )
+            appendLine()
+        }
         appendLine("## Concrete RRO APKs (${targetSpecs.size} APKs from ${sourceSpecs.size} Overlay Directories)")
         appendLine()
         appendLine("| Concrete APK | Layer | Priority | Contributing Overlays (broad -> specific) | Required System Properties |")
@@ -48,32 +65,39 @@ internal fun writeRroMatrixReport(
             appendLine("| `${spec.targetName}` | L${spec.layer} | `${spec.priority}` | $sourcesLabel | `$condExpr` |")
         }
         appendLine()
-        appendLine("## Effective Resource Values Across All ${allConfigs.size} Combinations")
+        appendLine("## Effective Resource Values Across All $activeConfigCount Active Combinations")
         appendLine()
 
-        val headerCols = listOf("Configuration", "Active APKs") + trackedKeys.map { key ->
-            val label = if (key.name in ambiguousNames || key.qualifier.isNotEmpty()) key.toString() else key.name
-            "`$label`"
-        }
-        appendLine("| ${headerCols.joinToString(" | ")} |")
-        appendLine("| ${headerCols.joinToString(" | ") { ":---" }} |")
-
-        for (config in allConfigs) {
-            val configLabel = properties.joinToString(" / ") { config.getValue(it.dirPrefix).propertyValue }
-            val activeSpecs = targetSpecs.filter { it.matches(config) }.sortedBy { it.priority }
-            val activeLabel = if (activeSpecs.isEmpty()) "(Base Only)" else activeSpecs.joinToString(", ") { "`${it.targetName}`" }
-
-            val rowCols = listOf("`$configLabel`", activeLabel) + trackedKeys.map { key ->
-                val winningEntry = activeSpecs.mapNotNull { targetMergedResources[it]?.get(key) }.lastOrNull()
-                if (winningEntry != null) {
-                    "**${escapeMdCell(winningEntry.resource.displayValue)}** _(${winningEntry.originDir})_"
-                } else if (baseResDirs.isEmpty()) {
-                    "_(base)_"
-                } else {
-                    escapeMdCell(baseResources[key]?.displayValue ?: "")
-                }
+        if (activeConfigCount > MAX_MATRIX_ROWS) {
+            appendLine(
+                "> Matrix table skipped: $activeConfigCount active property combinations exceed the report limit ($MAX_MATRIX_ROWS)."
+            )
+        } else {
+            val allConfigs = generateAllConfigurations(activeProperties)
+            val headerCols = listOf("Configuration", "Active APKs") + trackedKeys.map { key ->
+                val label = if (key.name in ambiguousNames || key.qualifier.isNotEmpty()) key.toString() else key.name
+                "`$label`"
             }
-            appendLine("| ${rowCols.joinToString(" | ")} |")
+            appendLine("| ${headerCols.joinToString(" | ")} |")
+            appendLine("| ${headerCols.joinToString(" | ") { ":---" }} |")
+
+            for (config in allConfigs) {
+                val configLabel = activeProperties.joinToString(" / ") { config.getValue(it.dirPrefix).propertyValue }
+                val activeSpecs = targetSpecs.filter { it.matches(config) }.sortedBy { it.priority }
+                val activeLabel = if (activeSpecs.isEmpty()) "(Base Only)" else activeSpecs.joinToString(", ") { "`${it.targetName}`" }
+
+                val rowCols = listOf("`$configLabel`", activeLabel) + trackedKeys.map { key ->
+                    val winningEntry = activeSpecs.mapNotNull { targetMergedResources[it]?.get(key) }.lastOrNull()
+                    if (winningEntry != null) {
+                        "**${escapeMdCell(winningEntry.resource.displayValue)}** _(${winningEntry.originDir})_"
+                    } else if (baseResDirs.isEmpty()) {
+                        "_(base)_"
+                    } else {
+                        escapeMdCell(baseResources[key]?.displayValue ?: "")
+                    }
+                }
+                appendLine("| ${rowCols.joinToString(" | ")} |")
+            }
         }
     }
 
