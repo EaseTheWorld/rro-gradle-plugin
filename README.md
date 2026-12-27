@@ -137,6 +137,8 @@ rroOverlays.configure {
     apkNamePrefix = "SettingsRro"
     // Optional overrides (omitted values respect existing `android { ... }` settings,
     // falling back to the defaults below):
+    // overlayPackagePrefix = "$targetPackage.rro" // override e.g. for targetPackage = "android"
+    // generateManifest = true    // auto-generates manifest when src/main/AndroidManifest.xml is absent
     // baseResDir = file("base/src/main/res")
     // overlaysDir = file("overlays")
     // compileSdk = 36

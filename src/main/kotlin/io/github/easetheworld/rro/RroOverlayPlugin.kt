@@ -17,9 +17,11 @@ private const val DEFAULT_MIN_SDK = 29
 @RroDsl
 class RroOverlaysConfig(project: Project) {
     var targetPackage: String = ""
+    var overlayPackagePrefix: String? = null
     var apkNamePrefix: String = project.name
     var baseResDir: File = project.file("base/src/main/res")
     var overlaysDir: File = project.file("overlays")
+    var generateManifest: Boolean? = null
     var compileSdk: Int? = null
     var minSdk: Int? = null
     var targetSdk: Int? = null
@@ -48,7 +50,11 @@ class RroOverlaysConfig(project: Project) {
         registerEnumProperty(name, dirPrefix, enumValues<E>().toList(), block)
     }
 
-    internal fun schemaSignature(): String = "$targetPackage|$apkNamePrefix|$properties"
+    internal fun resolvedOverlayPackagePrefix(): String =
+        overlayPackagePrefix?.trim()?.takeIf { it.isNotEmpty() } ?: "${targetPackage.trim()}.rro"
+
+    internal fun schemaSignature(): String =
+        "${targetPackage.trim()}|${resolvedOverlayPackagePrefix()}|$apkNamePrefix|$properties"
 }
 
 open class RroOverlaysExtension(private val project: Project) {
@@ -59,14 +65,20 @@ open class RroOverlaysExtension(private val project: Project) {
         configured = true
 
         val config = RroOverlaysConfig(project).apply(block)
-        require(config.targetPackage.isNotBlank()) {
-            "[RRO Config Error] 'targetPackage' must be set inside rroOverlays.configure { ... }."
+        val targetPkg = config.targetPackage.trim()
+        require(targetPkg.isNotEmpty() && targetPkg.none { it.isWhitespace() }) {
+            "[RRO Config Error] 'targetPackage' must be a non-empty Android package name without whitespace."
+        }
+        config.targetPackage = targetPkg
+
+        val rroBasePackage = config.resolvedOverlayPackagePrefix()
+        require(rroBasePackage.none { it.isWhitespace() }) {
+            "[RRO Config Error] 'overlayPackagePrefix' must not contain whitespace: '$rroBasePackage'"
         }
         require(config.baseResDir.isDirectory) {
             "[RRO Config Error] Base resource directory not found: ${config.baseResDir.path}"
         }
 
-        val rroBasePackage = "${config.targetPackage}.rro"
         val (sourceSpecs, targetSpecs) = discoverOverlays(
             overlaysRoot = config.overlaysDir,
             properties = config.properties,
@@ -91,23 +103,7 @@ open class RroOverlaysExtension(private val project: Project) {
         targetSpecs: List<RroTargetSpec>,
         packageTasksByBuildType: Map<String, TaskProvider<PackageRroApksTask>>
     ) {
-        if (!project.file("src/main/AndroidManifest.xml").isFile) {
-            val manifestOut = project.layout.buildDirectory.file("generated/rro/manifest/AndroidManifest.xml")
-            val manifestTask = project.tasks.register("generateRroMainManifest", GenerateRroManifestTask::class.java) {
-                group = "rro"
-                description = "Generates default conditional static RRO AndroidManifest.xml template."
-                outputManifest.set(manifestOut)
-                mustRunAfter(project.tasks.named("clean"))
-            }
-            android.sourceSets.getByName("main").manifest.srcFile(manifestOut.get().asFile)
-            project.tasks.named("preBuild") { dependsOn(manifestTask) }
-            project.tasks.matching {
-                it.name != "generateRroMainManifest" &&
-                    (it.name.contains("Manifest") || it.name.contains("Lint"))
-            }.configureEach {
-                dependsOn(manifestTask)
-            }
-        }
+        configureManifestTemplate(android, config)
 
         val resolvedCompileSdk = config.compileSdk ?: android.compileSdk ?: DEFAULT_COMPILE_SDK
         val resolvedMinSdk = config.minSdk ?: android.defaultConfig.minSdk ?: DEFAULT_MIN_SDK
@@ -149,32 +145,7 @@ open class RroOverlaysExtension(private val project: Project) {
                 )
             }
 
-            val platformStorePath = project.providers.gradleProperty("rro.keystore.file").orNull
-            if (platformStorePath != null) {
-                signingConfigs {
-                    create("platform") {
-                        storeFile = project.file(platformStorePath)
-                        storePassword = project.providers.gradleProperty("rro.keystore.password").getOrElse("")
-                        keyAlias = project.providers.gradleProperty("rro.key.alias").getOrElse("platform")
-                        keyPassword = project.providers.gradleProperty("rro.key.password").getOrElse("")
-                    }
-                }
-            }
-
-            buildTypes {
-                getByName("debug") {
-                    isDebuggable = false
-                    isMinifyEnabled = false
-                }
-                getByName("release") {
-                    isMinifyEnabled = false
-                    signingConfig = if (platformStorePath != null) {
-                        signingConfigs.getByName("platform")
-                    } else {
-                        signingConfigs.getByName("debug")
-                    }
-                }
-            }
+            configureSigningAndBuildTypes(this)
 
             flavorDimensions += "overlay"
             productFlavors {
@@ -191,6 +162,63 @@ open class RroOverlaysExtension(private val project: Project) {
             }
         }
 
+        configureVariants(targetSpecs, packageTasksByBuildType)
+    }
+
+    private fun configureManifestTemplate(android: ApplicationExtension, config: RroOverlaysConfig) {
+        val shouldGenerate = config.generateManifest ?: !project.file("src/main/AndroidManifest.xml").isFile
+        if (!shouldGenerate) return
+
+        val manifestOut = project.layout.buildDirectory.file("generated/rro/manifest/AndroidManifest.xml")
+        val manifestTask = project.tasks.register("generateRroMainManifest", GenerateRroManifestTask::class.java) {
+            group = "rro"
+            description = "Generates default conditional static RRO AndroidManifest.xml template."
+            outputManifest.set(manifestOut)
+            mustRunAfter(project.tasks.named("clean"))
+        }
+        android.sourceSets.getByName("main").manifest.srcFile(manifestOut.get().asFile)
+        project.tasks.named("preBuild") { dependsOn(manifestTask) }
+        project.tasks.matching {
+            it.name != "generateRroMainManifest" &&
+                (it.name.contains("Manifest") || it.name.contains("Lint"))
+        }.configureEach {
+            dependsOn(manifestTask)
+        }
+    }
+
+    private fun configureSigningAndBuildTypes(android: ApplicationExtension) {
+        val platformStorePath = project.providers.gradleProperty("rro.keystore.file").orNull
+        if (platformStorePath != null) {
+            android.signingConfigs {
+                maybeCreate("platform").apply {
+                    storeFile = project.file(platformStorePath)
+                    storePassword = project.providers.gradleProperty("rro.keystore.password").getOrElse("")
+                    keyAlias = project.providers.gradleProperty("rro.key.alias").getOrElse("platform")
+                    keyPassword = project.providers.gradleProperty("rro.key.password").getOrElse("")
+                }
+            }
+        }
+
+        android.buildTypes {
+            getByName("debug") {
+                isDebuggable = false
+                isMinifyEnabled = false
+            }
+            getByName("release") {
+                isMinifyEnabled = false
+                if (platformStorePath != null) {
+                    signingConfig = android.signingConfigs.getByName("platform")
+                } else if (signingConfig == null) {
+                    signingConfig = android.signingConfigs.getByName("debug")
+                }
+            }
+        }
+    }
+
+    private fun configureVariants(
+        targetSpecs: List<RroTargetSpec>,
+        packageTasksByBuildType: Map<String, TaskProvider<PackageRroApksTask>>
+    ) {
         val targetSpecByFlavor = targetSpecs.associateBy { it.flavorName }
         val androidComponents = project.extensions.getByType(ApplicationAndroidComponentsExtension::class.java)
         androidComponents.beforeVariants { variantBuilder ->
@@ -200,11 +228,11 @@ open class RroOverlaysExtension(private val project: Project) {
         androidComponents.onVariants { variant ->
             val flavorName = variant.flavorName ?: return@onVariants
             val spec = targetSpecByFlavor[flavorName] ?: return@onVariants
-            val variantCap = variant.name.replaceFirstChar { it.uppercaseChar() }
 
             if (spec.sources.size == 1) {
                 variant.sources.res?.addStaticSourceDirectory(spec.sources.single().resDir.path)
             } else {
+                val variantCap = variant.name.replaceFirstChar { it.uppercaseChar() }
                 val mergeTask = project.tasks.register("mergeRroRes$variantCap", MergeRroResTask::class.java) {
                     group = "rro"
                     description = "Merges shared group/'_or_' and specific overlay resources for ${spec.targetName} (${variant.name})."
@@ -275,7 +303,7 @@ open class RroOverlaysExtension(private val project: Project) {
                     )
                 }
                 val summary = "[verifyRroOverlays] OK: Verified ${sourceSpecs.size} overlay directory(ies) -> " +
-                    "${targetSpecs.size} concrete APK(s) across ${generateAllConfigurations(properties).size} configurations with 0 errors."
+                    "${targetSpecs.size} concrete APK(s) across ${countAllConfigurations(properties)} configurations with 0 errors."
                 markerOutput.get().asFile.apply {
                     parentFile.mkdirs()
                     writeText("$summary\n", Charsets.UTF_8)

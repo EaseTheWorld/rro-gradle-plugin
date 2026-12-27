@@ -17,7 +17,7 @@ interface RroPropertyValue {
  * - [dirToken]      : POSIX/Android-package-safe lowercase folder & APK token (e.g. `"usa"`, `"gt_line"`)
  * - [propertyValue] : exact Android `requiredSystemPropertyValue` string (e.g. `"USA"`, `"gt-line"`)
  */
-data class RroValueSpec(
+internal data class RroValueSpec(
     val dirToken: String,
     val propertyValue: String
 )
@@ -29,7 +29,7 @@ data class RroValueSpec(
  * - [values]    : permitted values in canonical order
  * - [groups]    : named subsets keyed by `dirAlias` (e.g. `"overseas" -> [USA, EUR]`)
  */
-data class RequiredSystemProperty(
+internal data class RequiredSystemProperty(
     val dirPrefix: String,
     val name: String,
     val values: List<RroValueSpec>,
@@ -37,12 +37,12 @@ data class RequiredSystemProperty(
     val order: Int
 )
 
-data class RroCondition(
+internal data class RroCondition(
     val property: RequiredSystemProperty,
     val value: RroValueSpec
 )
 
-data class GroupRef(
+internal data class GroupRef(
     val dirPrefix: String,
     val dirAlias: String
 )
@@ -51,7 +51,7 @@ data class GroupRef(
  * An authoring overlay directory under `overlays/` (may represent a single concrete target
  * or a shared group / `_or_` overlay that fans out to multiple concrete targets).
  */
-data class RroSourceDirSpec(
+internal data class RroSourceDirSpec(
     val dirName: String,
     val resDir: File,
     val expandedTargets: List<List<RroCondition>>,
@@ -64,7 +64,7 @@ data class RroSourceDirSpec(
 /**
  * A concrete Android RRO APK / AGP product flavor generated from one or more contributing overlay directories.
  */
-data class RroTargetSpec(
+internal data class RroTargetSpec(
     val targetName: String,
     val applicationId: String,
     val conditions: List<RroCondition>,
@@ -82,12 +82,12 @@ data class RroTargetSpec(
         conditions.all { config[it.property.dirPrefix] == it.value }
 }
 
-data class RroDiscoveryResult(
+internal data class RroDiscoveryResult(
     val sources: List<RroSourceDirSpec>,
     val targets: List<RroTargetSpec>
 )
 
-data class RroResourceKey(
+internal data class RroResourceKey(
     val type: String,
     val name: String,
     val qualifier: String
@@ -97,7 +97,7 @@ data class RroResourceKey(
         if (qualifier.isEmpty()) "$type/$name" else "$type-$qualifier/$name"
 }
 
-fun canonicalTargetName(conditions: List<RroCondition>): String =
+internal fun canonicalTargetName(conditions: List<RroCondition>): String =
     conditions
         .sortedBy { it.property.order }
         .joinToString("__") { "${it.property.dirPrefix}_${it.value.dirToken}" }
@@ -109,12 +109,18 @@ fun canonicalTargetName(conditions: List<RroCondition>): String =
  * - Layer 2 (2D): (0+1) -> 2030, (0+2) -> 2040, (1+2) -> 2050
  * - Layer 3 (3D): (0+1+2) -> 3060
  */
-fun computeDefaultPriority(conditions: List<RroCondition>): Int {
+internal fun computeDefaultPriority(conditions: List<RroCondition>): Int {
     val layer = conditions.size
     return layer * 1000 + conditions.sumOf { (it.property.order + 1) * 10 }
 }
 
-fun generateAllConfigurations(properties: List<RequiredSystemProperty>): List<Map<String, RroValueSpec>> =
+internal fun generateAllConfigurations(properties: List<RequiredSystemProperty>): List<Map<String, RroValueSpec>> =
     properties.fold(listOf(emptyMap())) { acc, prop ->
         acc.flatMap { current -> prop.values.map { value -> current + (prop.dirPrefix to value) } }
+    }
+
+internal fun countAllConfigurations(properties: List<RequiredSystemProperty>): Long =
+    properties.fold(1L) { acc, prop ->
+        val size = prop.values.size.toLong()
+        if (size > 0 && acc > Long.MAX_VALUE / size) Long.MAX_VALUE else acc * size
     }

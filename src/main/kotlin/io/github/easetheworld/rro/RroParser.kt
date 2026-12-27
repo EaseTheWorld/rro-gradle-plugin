@@ -9,7 +9,7 @@ private val safeTokenRegex = Regex("^[a-z0-9_]+$")
 /**
  * Validates declared [RequiredSystemProperty] schemas, values, and named groups.
  */
-fun validatePropertySchema(properties: List<RequiredSystemProperty>) {
+internal fun validatePropertySchema(properties: List<RequiredSystemProperty>) {
     require(properties.isNotEmpty()) {
         "[RRO Schema Error] At least one requiredSystemProperty must be declared."
     }
@@ -179,7 +179,7 @@ private fun parseSegment(
  * - `__`   : cross-property AND
  * - `_or_` : same-property value/group OR
  */
-fun parseOverlaySourceDir(
+internal fun parseOverlaySourceDir(
     dir: File,
     properties: List<RequiredSystemProperty>
 ): RroSourceDirSpec {
@@ -238,7 +238,7 @@ fun parseOverlaySourceDir(
     )
 }
 
-fun discoverOverlays(
+internal fun discoverOverlays(
     overlaysRoot: File,
     properties: List<RequiredSystemProperty>,
     rroBasePackage: String

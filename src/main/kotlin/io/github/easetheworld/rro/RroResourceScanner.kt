@@ -72,7 +72,30 @@ private fun Element.childElements(tagName: String? = null): List<Element> = buil
     }
 }
 
+private fun createSecureDocumentBuilderFactory(): DocumentBuilderFactory =
+    DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = true
+        isIgnoringComments = true
+        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+        setFeature("http://xml.org/sax/features/external-general-entities", false)
+        setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        isXIncludeAware = false
+        isExpandEntityReferences = false
+    }
+
 private fun extractScannedValue(type: String, elem: Element): ScannedResource.Value = when (type) {
+    "style" -> {
+        val parent = elem.getAttribute("parent").trim()
+        val items = elem.childElements("item")
+        val itemsDisplay = items.joinToString("; ") { "${it.getAttribute("name").trim()}=${it.textContent.trim()}" }
+        val parentPrefix = if (parent.isNotEmpty()) "parent=$parent; " else ""
+        ScannedResource.Value(
+            displayValue = "$parentPrefix$itemsDisplay",
+            comparableValue = "parent=$parent\u001E" + items.joinToString("\u001F") {
+                "${it.getAttribute("name").trim()}=${it.textContent.trim()}"
+            }
+        )
+    }
     "plurals" -> {
         val items = elem.childElements("item")
         ScannedResource.Value(
@@ -101,13 +124,11 @@ private fun extractScannedValue(type: String, elem: Element): ScannedResource.Va
 internal fun walkAndroidResDir(
     resDir: File,
     onValueElement: (folderName: String, qualifier: String, type: String, name: String, elem: Element) -> Unit,
-    onResourceFile: (folderName: String, resType: String, qualifier: String, resName: String, file: File) -> Unit
+    onResourceFile: (folderName: String, resType: String, qualifier: String, resName: String, file: File) -> Unit,
+    onValuesRootElement: (folderName: String, root: Element) -> Unit = { _, _ -> }
 ) {
     if (!resDir.isDirectory) return
-    val dbf = DocumentBuilderFactory.newInstance().apply {
-        isNamespaceAware = true
-        isIgnoringComments = true
-    }
+    val documentBuilder = createSecureDocumentBuilderFactory().newDocumentBuilder()
 
     val subDirs = resDir.listFiles { f -> f.isDirectory }?.sortedBy { it.name } ?: return
     for (subDir in subDirs) {
@@ -120,7 +141,8 @@ internal fun walkAndroidResDir(
                 ?.sortedBy { it.name }
                 ?: continue
             for (xmlFile in xmlFiles) {
-                val root = dbf.newDocumentBuilder().parse(xmlFile).documentElement ?: continue
+                val root = documentBuilder.parse(xmlFile).documentElement ?: continue
+                onValuesRootElement(folderName, root)
                 for (elem in root.childElements()) {
                     val name = elem.getAttribute("name").trim()
                     if (name.isEmpty()) continue
@@ -166,11 +188,12 @@ internal fun scanAndroidResDir(resDir: File): ScanResult {
  * Overwrites both XML value entries and file resources cleanly even when extensions change
  * (e.g. `ic_badge.png` overridden by `ic_badge.xml`).
  */
-fun mergeAndroidResDirs(orderedSourceDirs: List<File>, outRoot: File) {
+internal fun mergeAndroidResDirs(orderedSourceDirs: List<File>, outRoot: File) {
     if (outRoot.exists()) outRoot.deleteRecursively()
     outRoot.mkdirs()
 
     val mergedValuesByFolder = linkedMapOf<String, LinkedHashMap<String, Element>>()
+    val mergedNamespacesByFolder = linkedMapOf<String, LinkedHashMap<String, String>>()
     val mergedFilesByFolder = linkedMapOf<String, LinkedHashMap<String, File>>()
     for (resDir in orderedSourceDirs) {
         walkAndroidResDir(
@@ -180,6 +203,15 @@ fun mergeAndroidResDirs(orderedSourceDirs: List<File>, outRoot: File) {
             },
             onResourceFile = { folderName, _, _, resName, file ->
                 mergedFilesByFolder.getOrPut(folderName) { linkedMapOf() }[resName] = file
+            },
+            onValuesRootElement = { folderName, root ->
+                val attrs = root.attributes
+                for (i in 0 until attrs.length) {
+                    val attr = attrs.item(i)
+                    if (attr.nodeName == "xmlns" || attr.nodeName.startsWith("xmlns:")) {
+                        mergedNamespacesByFolder.getOrPut(folderName) { linkedMapOf() }[attr.nodeName] = attr.nodeValue
+                    }
+                }
             }
         )
     }
@@ -191,7 +223,7 @@ fun mergeAndroidResDirs(orderedSourceDirs: List<File>, outRoot: File) {
         }
     }
 
-    val dbf = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+    val documentBuilder = createSecureDocumentBuilderFactory().newDocumentBuilder()
     val transformer = TransformerFactory.newInstance().newTransformer().apply {
         setOutputProperty(OutputKeys.INDENT, "yes")
         setOutputProperty("{http://xml.apache.org/xslt}indent-amount", "4")
@@ -200,8 +232,11 @@ fun mergeAndroidResDirs(orderedSourceDirs: List<File>, outRoot: File) {
 
     for ((folderName, entries) in mergedValuesByFolder) {
         if (entries.isEmpty()) continue
-        val outDoc = dbf.newDocumentBuilder().newDocument()
+        val outDoc = documentBuilder.newDocument()
         val resourcesElem = outDoc.createElement("resources")
+        mergedNamespacesByFolder[folderName].orEmpty().forEach { (attrName, attrValue) ->
+            resourcesElem.setAttribute(attrName, attrValue)
+        }
         outDoc.appendChild(resourcesElem)
         entries.values.forEach { resourcesElem.appendChild(outDoc.importNode(it, true)) }
 
@@ -295,13 +330,25 @@ private fun checkCrossLayerCollisions(
     targetMergedResources: Map<RroTargetSpec, Map<RroResourceKey, MergedEntry>>
 ): List<String> = buildList {
     val reported = mutableSetOf<String>()
+    val targetsByKey = linkedMapOf<RroResourceKey, MutableList<RroTargetSpec>>()
+    for (spec in targetSpecs) {
+        for (resKey in targetMergedResources[spec]?.keys.orEmpty()) {
+            targetsByKey.getOrPut(resKey) { mutableListOf() } += spec
+        }
+    }
 
-    for (config in generateAllConfigurations(properties)) {
-        val activeSpecs = targetSpecs.filter { it.matches(config) }
-        val activeKeys = activeSpecs.flatMapTo(linkedSetOf()) { targetMergedResources[it]?.keys.orEmpty() }
+    for ((resKey, targetsForKey) in targetsByKey) {
+        if (targetsForKey.size <= 1) continue
 
-        for (resKey in activeKeys) {
-            val contributors = activeSpecs.filter { targetMergedResources[it]?.containsKey(resKey) == true }
+        // Restrict enumeration to only the properties referenced by targets that touch this key,
+        // preventing combinatorial OOM on large schemas while remaining mathematically equivalent.
+        val relevantPrefixes = targetsForKey.flatMapTo(hashSetOf()) { target ->
+            target.conditions.map { it.property.dirPrefix }
+        }
+        val relevantProps = properties.filter { it.dirPrefix in relevantPrefixes }
+
+        for (config in generateAllConfigurations(relevantProps)) {
+            val contributors = targetsForKey.filter { it.matches(config) }
             if (contributors.size <= 1) continue
 
             val maxLayer = contributors.maxOf { it.layer }
@@ -314,7 +361,7 @@ private fun checkCrossLayerCollisions(
             val suggestedOverlay = canonicalTargetName(
                 topContributors.flatMap { it.conditions }.distinctBy { it.property.dirPrefix }
             )
-            val configLabel = properties.joinToString("+") { config.getValue(it.dirPrefix).propertyValue }
+            val configLabel = relevantProps.joinToString("+") { config.getValue(it.dirPrefix).propertyValue }
             add(
                 "[Overlay Collision] Resource '$resKey' is overridden by multiple Layer-$maxLayer " +
                     "overlays ($names) in configuration [$configLabel]. " +
@@ -322,6 +369,54 @@ private fun checkCrossLayerCollisions(
             )
         }
     }
+}
+
+/**
+ * Returns the origin label (`"base"` or an overlay dirName) if [target] unambiguously inherits
+ * [value] for [key] from a broader shared source, a lower-layer overlay, or base; otherwise `null`.
+ */
+private fun findUnambiguousInheritedOrigin(
+    source: RroSourceDirSpec,
+    target: RroTargetSpec,
+    key: RroResourceKey,
+    value: ScannedResource,
+    baseResources: Map<RroResourceKey, ScannedResource>,
+    sourceResMaps: Map<RroSourceDirSpec, Map<RroResourceKey, ScannedResource>>,
+    targetSpecs: List<RroTargetSpec>,
+    targetMergedResources: Map<RroTargetSpec, Map<RroResourceKey, MergedEntry>>
+): String? {
+    // 1. Check broader shared source within the same target APK
+    val broaderSameTarget = target.sources.filter {
+        it.fanOutCount > source.fanOutCount && sourceResMaps[it]?.containsKey(key) == true
+    }
+    if (broaderSameTarget.isNotEmpty()) {
+        val minBroaderFanOut = broaderSameTarget.minOf { it.fanOutCount }
+        val narrowestBroader = broaderSameTarget.filter { it.fanOutCount == minBroaderFanOut }
+        if (narrowestBroader.map { sourceResMaps[it]!!.getValue(key).comparableValue }.distinct().size > 1) {
+            return null // Exempt: resolves an intra-target conflict among broader shared sources
+        }
+        val parent = narrowestBroader.last()
+        return parent.dirName.takeIf { sourceResMaps[parent]!!.getValue(key).comparableValue == value.comparableValue }
+    }
+
+    // 2. Check lower-layer active APKs matching this target's conditions
+    val targetCondMap = target.conditions.associate { it.property.dirPrefix to it.value }
+    val lowerActive = targetSpecs.filter { other ->
+        other.layer < target.layer &&
+            other.conditions.all { targetCondMap[it.property.dirPrefix] == it.value } &&
+            targetMergedResources[other]?.containsKey(key) == true
+    }
+    if (lowerActive.isEmpty()) {
+        val baseVal = baseResources[key]
+        return "base".takeIf { baseVal != null && baseVal.comparableValue == value.comparableValue }
+    }
+
+    val maxLowerLayer = lowerActive.maxOf { it.layer }
+    val topLower = lowerActive.filter { it.layer == maxLowerLayer }
+    if (topLower.size > 1) return null // Exempt: resolves a lower-layer cross-APK collision
+
+    val inherited = targetMergedResources[topLower.single()]!!.getValue(key)
+    return inherited.originDir.takeIf { inherited.resource.comparableValue == value.comparableValue }
 }
 
 /**
@@ -339,74 +434,21 @@ private fun checkRedundantOverrides(
     val targetByName = targetSpecs.associateBy { it.targetName }
 
     for (source in sourceSpecs) {
-        val resMap = sourceResMaps[source].orEmpty()
         val expandedTargets = source.expandedTargets.mapNotNull { targetByName[canonicalTargetName(it)] }
         if (expandedTargets.isEmpty()) continue
 
-        for ((key, res) in resMap) {
+        for ((key, res) in sourceResMaps[source].orEmpty()) {
             if (res is ScannedResource.FileRef) continue
 
-            var allTargetsRedundant = true
-            var redundantOrigin: String? = null
-
-            for (target in expandedTargets) {
-                // 1. Check broader shared source within the same target APK
-                val broaderSameTarget = target.sources
-                    .filter { it.fanOutCount > source.fanOutCount && sourceResMaps[it]?.containsKey(key) == true }
-                if (broaderSameTarget.isNotEmpty()) {
-                    val minBroaderFanOut = broaderSameTarget.minOf { it.fanOutCount }
-                    val narrowestBroader = broaderSameTarget.filter { it.fanOutCount == minBroaderFanOut }
-                    if (narrowestBroader.map { sourceResMaps[it]!!.getValue(key).comparableValue }.distinct().size > 1) {
-                        allTargetsRedundant = false
-                        break
-                    }
-                    val parent = narrowestBroader.last()
-                    if (sourceResMaps[parent]!!.getValue(key).comparableValue == res.comparableValue) {
-                        redundantOrigin = parent.dirName
-                        continue
-                    } else {
-                        allTargetsRedundant = false
-                        break
-                    }
-                }
-
-                // 2. Check lower-layer active APKs for this target's conditions
-                val targetCondMap = target.conditions.associate { it.property.dirPrefix to it.value }
-                val lowerActive = targetSpecs.filter { other ->
-                    other.layer < target.layer &&
-                        other.conditions.all { targetCondMap[it.property.dirPrefix] == it.value } &&
-                        targetMergedResources[other]?.containsKey(key) == true
-                }
-
-                if (lowerActive.isEmpty()) {
-                    val baseVal = baseResources[key]
-                    if (baseVal != null && baseVal.comparableValue == res.comparableValue) {
-                        redundantOrigin = "base"
-                    } else {
-                        allTargetsRedundant = false
-                        break
-                    }
-                } else {
-                    val maxLowerLayer = lowerActive.maxOf { it.layer }
-                    val topLower = lowerActive.filter { it.layer == maxLowerLayer }
-                    if (topLower.size > 1) {
-                        allTargetsRedundant = false
-                        break
-                    }
-                    val inherited = targetMergedResources[topLower.single()]!!.getValue(key)
-                    if (inherited.resource.comparableValue == res.comparableValue) {
-                        redundantOrigin = inherited.originDir
-                    } else {
-                        allTargetsRedundant = false
-                        break
-                    }
-                }
+            val origins = expandedTargets.map { target ->
+                findUnambiguousInheritedOrigin(
+                    source, target, key, res, baseResources, sourceResMaps, targetSpecs, targetMergedResources
+                )
             }
-
-            if (allTargetsRedundant && redundantOrigin != null) {
+            if (origins.all { it != null }) {
                 add(
                     "[Redundant Override] Overlay '${source.dirName}' sets '$key' to '${res.displayValue}', " +
-                        "which is already identical to '$redundantOrigin'. Remove the duplicate entry."
+                        "which is already identical to '${origins.last()}'. Remove the duplicate entry."
                 )
             }
         }
@@ -417,7 +459,7 @@ private fun checkRedundantOverrides(
  * Pure verification engine used by `verifyRroOverlays` task and unit tests.
  * Returns a list of human-readable error strings (empty if valid).
  */
-fun verifyOverlays(
+internal fun verifyOverlays(
     properties: List<RequiredSystemProperty>,
     baseResDir: File,
     sourceSpecs: List<RroSourceDirSpec>,
