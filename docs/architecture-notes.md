@@ -112,3 +112,27 @@ rroOverlays {
 - [ ] 모든 프로퍼티가 플랫폼별로 다른가, 아니면 일부 프로퍼티만 다른가?
 - [ ] 한 차량에 SDV·Legacy 프로퍼티가 동시에 세팅되는 과도기 케이스가 존재하는가? (존재한다면 우선순위 규칙 필요)
 - [ ] 시스템 이미지 패키징 파이프라인에서 **단일 통합 `config.xml`**이 필수인가, 아니면 `OverlayConfig` `<merge path="..."/>`로 다중 파일을 수용할 수 있는가?
+
+---
+
+## 3. [미확정 가정] 차종 시리즈별 RRO 배포 방식 이원화 (다중 조건부 vs 단일 무조건)
+
+### 3.1 배경
+차종 시리즈에 따라 시스템 이미지 구성 방식이 다를 수 있음:
+- **시리즈 A (통합 이미지)**: 모든 조건부 RRO APK를 이미지에 함께 탑재하고, 부팅 시 `requiredSystemProperty*`로 OS가 자동 분기.
+- **시리즈 B (전용 이미지)**: 이미지 빌드 시점에 이미 차종·지역이 확정되어 있어, `requiredSystemProperty`가 없는 **단일 무조건(Unconditional) RRO APK 1개**만 탑재 (시스템 프로퍼티 자체가 존재하지 않을 수도 있음).
+
+### 3.2 RRO-First가 결정적으로 유리한 이유 (배포 메커니즘 추상화)
+
+```text
+[시리즈 A: 통합 이미지]  동일한 App APK  ◀──  다중 조건부 RRO APK 세트 (requiredSystemProperty로 부팅 시 선택)
+[시리즈 B: 전용 이미지]  동일한 App APK  ◀──  단일 무조건 RRO APK 1개   (이미지 빌드 시 확정, property 불필요)
+```
+
+- 앱 코드가 `SystemProperties`를 직접 참조하면, 프로퍼티가 없는 시리즈 B에서 예외 분기가 필요해져 **단일 앱 바이너리 유지가 깨짐**.
+- **RRO-First (`RroR` + `RroFeaturePolicy`)**에서는 앱이 *"리소스가 부팅 시 프로퍼티로 선택됐는지(시리즈 A), 이미지 빌드 시 단일 APK로 고정됐는지(시리즈 B)"*를 알 필요가 없어, **완전히 동일한 앱 APK 1개**로 두 시리즈를 모두 지원할 수 있음.
+
+### 3.3 향후 플러그인 확장 가능성 (단일 `overlays/` 소스 공유)
+- 시리즈 B용 단일 무조건 RRO APK는 본질적으로 `overlays/`의 계층형 오버레이들(예: `region_overseas` → `region_usa` → `fuel_ev` → `region_usa__fuel_ev`)을 특정 SKU 조합 1개(`LHD + USA + EV`) 기준으로 priority 순으로 미리 병합(flatten)하고 `requiredSystemProperty*`를 제거해 패키징한 APK 1개와 동일함.
+- 따라서 추후 시리즈 B가 확정되더라도 **리소스 원본(`overlays/`)을 중복 관리하지 않고**, 동일 소스에서 시리즈 A(다중 조건부 APK 세트)와 시리즈 B(단일 정적 APK)를 모두 산출하는 방향으로 자연스럽게 확장 가능함.
+
