@@ -50,7 +50,7 @@ private fun Element.childElements(tagName: String? = null): List<Element> = buil
     }
 }
 
-private fun createSecureDocumentBuilder(): DocumentBuilder =
+internal fun createSecureDocumentBuilder(): DocumentBuilder =
     DocumentBuilderFactory.newInstance().apply {
         isNamespaceAware = true
         isIgnoringComments = true

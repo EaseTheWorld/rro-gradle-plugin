@@ -15,6 +15,8 @@ import java.io.File
 private const val DEFAULT_COMPILE_SDK = 36
 private const val DEFAULT_MIN_SDK = 29
 private const val OVERLAY_FLAVOR_DIMENSION = "overlay"
+private const val FLATTENED_FLAVOR_NAME = "flattened"
+private const val PROPERTIES_FILE_GRADLE_PROP = "rro.propertiesFile"
 private val androidPackageSegmentRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*$")
 
 internal fun isValidAndroidPackageName(pkg: String, allowSingleSegment: Boolean = false): Boolean {
@@ -38,6 +40,7 @@ internal fun defaultDirPrefix(enumClass: Class<out Enum<*>>): String {
 
 internal data class FinalizedRroState(
     val targetSpecByFlavor: Map<String, RroTargetSpec>,
+    val flattenedSpec: FlattenedRroSpec?,
     val packageTasksByBuildType: Map<String, TaskProvider<PackageRroApksTask>>
 )
 
@@ -134,25 +137,81 @@ open class RroOverlaysExtension(private val project: Project) {
         }
 
         val mainResDirs = android.sourceSets.getByName("main").res.directories.map { project.file(it) }
-        configureAndroidExtension(android, rroBasePackage, targetSpecs)
+        val flattenedSpec = resolveOptionalFlattenedSpec(rroBasePackage, targetSpecs)
+        configureAndroidExtension(android, rroBasePackage, targetSpecs, flattenedSpec)
         val packageTasksByBuildType = registerRroTasks(
             buildTypeNames = android.buildTypes.names.toList(),
             rroBasePackage = rroBasePackage,
             targetSpecs = targetSpecs,
+            flattenedSpec = flattenedSpec,
             mainResDirs = mainResDirs
         )
         return FinalizedRroState(
             targetSpecByFlavor = targetSpecs.associateBy { it.flavorName },
+            flattenedSpec = flattenedSpec,
             packageTasksByBuildType = packageTasksByBuildType
         )
+    }
+
+    private fun resolvePropertiesFile(rawPath: String): File {
+        val direct = File(rawPath)
+        if (direct.isAbsolute) {
+            require(direct.isFile) {
+                "[RRO Flatten Error] Properties file not found: ${direct.path}"
+            }
+            return direct
+        }
+        val moduleRelative = project.file(rawPath)
+        if (moduleRelative.isFile) return moduleRelative
+        val rootRelative = project.rootProject.file(rawPath)
+        if (rootRelative.isFile) return rootRelative
+        throw GradleException(
+            "[RRO Flatten Error] Properties file not found at '${moduleRelative.path}' or '${rootRelative.path}'."
+        )
+    }
+
+    private fun resolveOptionalFlattenedSpec(
+        rroBasePackage: String,
+        targetSpecs: List<RroTargetSpec>
+    ): FlattenedRroSpec? {
+        val rawPath = project.providers.gradleProperty(PROPERTIES_FILE_GRADLE_PROP).orNull
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+
+        val resolvedFile = resolvePropertiesFile(rawPath)
+        val content = project.providers
+            .fileContents(project.layout.file(project.provider { resolvedFile }))
+            .asText
+            .get()
+        val rawSystemProperties = parseSystemPropertiesText(content)
+        return resolveFlattenedOverlay(
+            properties = properties,
+            targetSpecs = targetSpecs,
+            rawSystemProperties = rawSystemProperties,
+            rroBasePackage = rroBasePackage,
+            sourceLabel = resolvedFile.path
+        ).also { flat ->
+            if (flat.unsetPropertyNames.isNotEmpty()) {
+                project.logger.lifecycle(
+                    "[rro-overlay] Unset properties in ${resolvedFile.name} (treated as unmatched): " +
+                        flat.unsetPropertyNames.joinToString(", ")
+                )
+            }
+            val matchedNames = if (flat.orderedSources.isEmpty()) "none (base only)" else flat.orderedSources.joinToString(" -> ") { it.dirName }
+            project.logger.lifecycle(
+                "[rro-overlay] Flattened RRO mode (${resolvedFile.name}): config='${flat.configSlug}', sources=[$matchedNames]"
+            )
+        }
     }
 
     private fun configureAndroidExtension(
         android: ApplicationExtension,
         rroBasePackage: String,
-        targetSpecs: List<RroTargetSpec>
+        targetSpecs: List<RroTargetSpec>,
+        flattenedSpec: FlattenedRroSpec?
     ) {
-        configureManifestTemplate(android)
+        configureManifestTemplate(android, isFlattenedMode = flattenedSpec != null)
 
         val resolvedCompileSdk = compileSdk ?: android.compileSdk ?: DEFAULT_COMPILE_SDK
         val resolvedMinSdk = minSdk ?: android.defaultConfig.minSdk ?: DEFAULT_MIN_SDK
@@ -200,28 +259,48 @@ open class RroOverlaysExtension(private val project: Project) {
                 flavorDimensions += OVERLAY_FLAVOR_DIMENSION
             }
             productFlavors {
-                targetSpecs.forEach { spec ->
-                    create(spec.flavorName) {
+                if (flattenedSpec != null) {
+                    create(FLATTENED_FLAVOR_NAME) {
                         dimension = OVERLAY_FLAVOR_DIMENSION
-                        applicationId = spec.applicationId
+                        applicationId = flattenedSpec.applicationId
                         manifestPlaceholders["rroTargetPackage"] = targetPackage
-                        manifestPlaceholders["rroPriority"] = spec.priority.toString()
-                        manifestPlaceholders["rroPropName"] = spec.requiredPropNames
-                        manifestPlaceholders["rroPropValue"] = spec.requiredPropValues
+                        manifestPlaceholders["rroPriority"] = flattenedSpec.priority.toString()
+                        manifestPlaceholders["rroPropName"] = ""
+                        manifestPlaceholders["rroPropValue"] = ""
+                    }
+                } else {
+                    targetSpecs.forEach { spec ->
+                        create(spec.flavorName) {
+                            dimension = OVERLAY_FLAVOR_DIMENSION
+                            applicationId = spec.applicationId
+                            manifestPlaceholders["rroTargetPackage"] = targetPackage
+                            manifestPlaceholders["rroPriority"] = spec.priority.toString()
+                            manifestPlaceholders["rroPropName"] = spec.requiredPropNames
+                            manifestPlaceholders["rroPropValue"] = spec.requiredPropValues
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun configureManifestTemplate(android: ApplicationExtension) {
-        val shouldGenerate = generateManifest ?: !project.file("src/main/AndroidManifest.xml").isFile
-        if (!shouldGenerate) return
+    private fun configureManifestTemplate(android: ApplicationExtension, isFlattenedMode: Boolean) {
+        val customManifestFile = project.file("src/main/AndroidManifest.xml")
+        val shouldGenerateDefault = generateManifest ?: !customManifestFile.isFile
+        if (!shouldGenerateDefault && !isFlattenedMode) return
 
         val manifestOut = project.layout.buildDirectory.file("generated/rro/manifest/AndroidManifest.xml")
         val manifestTask = project.tasks.register("generateRroMainManifest", GenerateRroManifestTask::class.java) {
             group = "rro"
-            description = "Generates default conditional static RRO AndroidManifest.xml template."
+            description = if (isFlattenedMode) {
+                "Generates unconditional static RRO AndroidManifest.xml template for flattened mode."
+            } else {
+                "Generates default conditional static RRO AndroidManifest.xml template."
+            }
+            includeRequiredSystemProperties.set(!isFlattenedMode)
+            if (!shouldGenerateDefault && customManifestFile.isFile) {
+                sourceCustomManifest.set(customManifestFile)
+            }
             outputManifest.set(manifestOut)
             mustRunAfter(project.tasks.named("clean"))
         }
@@ -269,42 +348,98 @@ open class RroOverlaysExtension(private val project: Project) {
             .firstOrNull { (dimension, _) -> dimension == OVERLAY_FLAVOR_DIMENSION }
             ?.second
             ?: return
-        val spec = state.targetSpecByFlavor[overlayFlavorName] ?: return
-
-        if (spec.sources.size == 1) {
-            variant.sources.res?.addStaticSourceDirectory(spec.sources.single().resDir.path)
-        } else {
-            val variantCap = variant.name.replaceFirstChar { it.uppercaseChar() }
-            val mergeTask = project.tasks.register("mergeRroRes$variantCap", MergeRroResTask::class.java) {
-                group = "rro"
-                description = "Merges shared group/'_or_' and specific overlay resources for ${spec.targetName} (${variant.name})."
-                spec.sources.forEach { src ->
-                    orderedSourceDirs.add(project.layout.dir(project.provider { src.resDir }))
-                }
-            }
-            variant.sources.res?.addGeneratedSourceDirectory(mergeTask, MergeRroResTask::outputDir)
-        }
 
         val buildType = variant.buildType ?: return
         val extraFlavorTokens = variant.productFlavors
             .filter { (dimension, _) -> dimension != OVERLAY_FLAVOR_DIMENSION }
             .map { (_, flavor) -> flavor }
+
+        val flat = state.flattenedSpec
+        if (flat != null && overlayFlavorName == FLATTENED_FLAVOR_NAME) {
+            wireVariantResources(variant, flat.configSlug, flat.orderedSources)
+            val outputTargetName = if (extraFlavorTokens.isEmpty()) {
+                flat.configSlug
+            } else {
+                (extraFlavorTokens + flat.configSlug).joinToString("_")
+            }
+            wireVariantApkInput(
+                variant = variant,
+                buildType = buildType,
+                state = state,
+                outputTargetName = outputTargetName,
+                layer = 0,
+                priority = flat.priority,
+                requiredPropNames = "",
+                requiredPropValues = "",
+                sources = flat.orderedSources
+            )
+            return
+        }
+
+        val spec = state.targetSpecByFlavor[overlayFlavorName] ?: return
+        wireVariantResources(variant, spec.targetName, spec.sources)
         val outputTargetName = if (extraFlavorTokens.isEmpty()) {
             spec.targetName
         } else {
             (extraFlavorTokens + spec.targetName).joinToString("_")
         }
+        wireVariantApkInput(
+            variant = variant,
+            buildType = buildType,
+            state = state,
+            outputTargetName = outputTargetName,
+            layer = spec.layer,
+            priority = spec.priority,
+            requiredPropNames = spec.requiredPropNames,
+            requiredPropValues = spec.requiredPropValues,
+            sources = spec.sources
+        )
+    }
+
+    private fun wireVariantResources(
+        variant: ApplicationVariant,
+        label: String,
+        sources: List<RroSourceDirSpec>
+    ) {
+        when (sources.size) {
+            0 -> Unit
+            1 -> variant.sources.res?.addStaticSourceDirectory(sources.single().resDir.path)
+            else -> {
+                val variantCap = variant.name.replaceFirstChar { it.uppercaseChar() }
+                val mergeTask = project.tasks.register("mergeRroRes$variantCap", MergeRroResTask::class.java) {
+                    group = "rro"
+                    description = "Merges overlay resources in priority order for $label (${variant.name})."
+                    sources.forEach { src ->
+                        orderedSourceDirs.add(project.layout.dir(project.provider { src.resDir }))
+                    }
+                }
+                variant.sources.res?.addGeneratedSourceDirectory(mergeTask, MergeRroResTask::outputDir)
+            }
+        }
+    }
+
+    private fun wireVariantApkInput(
+        variant: ApplicationVariant,
+        buildType: String,
+        state: FinalizedRroState,
+        outputTargetName: String,
+        layer: Int,
+        priority: Int,
+        requiredPropNames: String,
+        requiredPropValues: String,
+        sources: List<RroSourceDirSpec>
+    ) {
         val apkDirProvider = variant.artifacts.get(SingleArtifact.APK)
         val artifactsLoader = variant.artifacts.getBuiltArtifactsLoader()
         state.packageTasksByBuildType[buildType]?.configure {
             apkInputs.add(
                 project.objects.newInstance(RroApkInput::class.java).apply {
                     targetName.set(outputTargetName)
-                    layer.set(spec.layer)
-                    priority.set(spec.priority)
-                    requiredPropNames.set(spec.requiredPropNames)
-                    requiredPropValues.set(spec.requiredPropValues)
-                    sourceDirNames.set(spec.sources.map { it.dirName })
+                    this.layer.set(layer)
+                    this.priority.set(priority)
+                    this.requiredPropNames.set(requiredPropNames)
+                    this.requiredPropValues.set(requiredPropValues)
+                    sourceDirNames.set(sources.map { it.dirName })
                     apkDir.set(apkDirProvider)
                     builtArtifactsLoader.set(artifactsLoader)
                 }
@@ -334,6 +469,7 @@ open class RroOverlaysExtension(private val project: Project) {
         buildTypeNames: List<String>,
         rroBasePackage: String,
         targetSpecs: List<RroTargetSpec>,
+        flattenedSpec: FlattenedRroSpec?,
         mainResDirs: List<File>
     ): Map<String, TaskProvider<PackageRroApksTask>> {
         val declaredProperties = properties.toList()
@@ -370,7 +506,18 @@ open class RroOverlaysExtension(private val project: Project) {
             description = "Generates priority-ordered Android 11+ OverlayConfig config.xml."
             dependsOn(verifyRroOverlays)
             this.projectPath.set(modulePath)
-            this.entries.set(
+            val configEntries = if (flattenedSpec != null) {
+                listOf(
+                    project.objects.newInstance(RroOverlayConfigEntry::class.java).apply {
+                        targetName.set(flattenedSpec.configSlug)
+                        applicationId.set(flattenedSpec.applicationId)
+                        layer.set(0)
+                        priority.set(flattenedSpec.priority)
+                        requiredPropNames.set("")
+                        requiredPropValues.set("")
+                    }
+                )
+            } else {
                 targetSpecs.map { spec ->
                     project.objects.newInstance(RroOverlayConfigEntry::class.java).apply {
                         targetName.set(spec.targetName)
@@ -381,18 +528,57 @@ open class RroOverlaysExtension(private val project: Project) {
                         requiredPropValues.set(spec.requiredPropValues)
                     }
                 }
-            )
-            this.outputXml.set(buildDirectory.file("outputs/rro/aosp/config.xml"))
+            }
+            this.entries.set(configEntries)
+            val xmlRelativePath = if (flattenedSpec != null) {
+                "outputs/rro/flattened/aosp/config.xml"
+            } else {
+                "outputs/rro/aosp/config.xml"
+            }
+            this.outputXml.set(buildDirectory.file(xmlRelativePath))
         }
 
-        val packageTasksByBuildType = buildTypeNames.associateWith { buildType ->
-            val buildTypeCap = buildType.replaceFirstChar { it.uppercaseChar() }
-            project.tasks.register("packageAllRros$buildTypeCap", PackageRroApksTask::class.java) {
-                group = "rro"
-                description = "Validates, builds, and collects all conditional RRO ($buildType) APKs into build/outputs/rro/$buildType/."
-                buildTypeName.set(buildType)
-                apkNamePrefix.set(apkNamePrefixValue)
-                outputDir.set(buildDirectory.dir("outputs/rro/$buildType"))
+        val packageTasksByBuildType = if (flattenedSpec != null) {
+            buildTypeNames.associateWith { buildType ->
+                val buildTypeCap = buildType.replaceFirstChar { it.uppercaseChar() }
+                project.tasks.register("packageAllRros$buildTypeCap") {
+                    group = "rro"
+                    description = "Validates, builds, and collects all conditional RRO ($buildType) APKs into build/outputs/rro/$buildType/."
+                    doLast {
+                        throw GradleException(
+                            "[RRO Config Error] Task 'packageAllRros$buildTypeCap' cannot run while '-P$PROPERTIES_FILE_GRADLE_PROP' is set. " +
+                                "Remove '-P$PROPERTIES_FILE_GRADLE_PROP' for conditional APKs, or run 'packageFlattenedRro$buildTypeCap' instead."
+                        )
+                    }
+                }
+                project.tasks.register("packageFlattenedRro$buildTypeCap", PackageRroApksTask::class.java) {
+                    group = "rro"
+                    description = "Validates, flattens matching overlays from '-P$PROPERTIES_FILE_GRADLE_PROP', and packages a single unconditional RRO ($buildType) APK."
+                    buildTypeName.set(buildType)
+                    apkNamePrefix.set(apkNamePrefixValue)
+                    outputDir.set(buildDirectory.dir("outputs/rro/flattened/$buildType"))
+                }
+            }
+        } else {
+            buildTypeNames.associateWith { buildType ->
+                val buildTypeCap = buildType.replaceFirstChar { it.uppercaseChar() }
+                project.tasks.register("packageFlattenedRro$buildTypeCap") {
+                    group = "rro"
+                    description = "Builds a single flattened unconditional RRO ($buildType) APK from '-P$PROPERTIES_FILE_GRADLE_PROP=<path>' (e.g. 'adb shell getprop > properties.txt')."
+                    doLast {
+                        throw GradleException(
+                            "[RRO Flatten Error] Task 'packageFlattenedRro$buildTypeCap' requires '-P$PROPERTIES_FILE_GRADLE_PROP=<path>' " +
+                                "(e.g. generated via 'adb shell getprop > properties.txt')."
+                        )
+                    }
+                }
+                project.tasks.register("packageAllRros$buildTypeCap", PackageRroApksTask::class.java) {
+                    group = "rro"
+                    description = "Validates, builds, and collects all conditional RRO ($buildType) APKs into build/outputs/rro/$buildType/."
+                    buildTypeName.set(buildType)
+                    apkNamePrefix.set(apkNamePrefixValue)
+                    outputDir.set(buildDirectory.dir("outputs/rro/$buildType"))
+                }
             }
         }
 

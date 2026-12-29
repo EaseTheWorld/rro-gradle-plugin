@@ -132,7 +132,8 @@ rroOverlays {
 - 앱 코드가 `SystemProperties`를 직접 참조하면, 프로퍼티가 없는 시리즈 B에서 예외 분기가 필요해져 **단일 앱 바이너리 유지가 깨짐**.
 - **RRO-First (`RroR` + `RroFeaturePolicy`)**에서는 앱이 *"리소스가 부팅 시 프로퍼티로 선택됐는지(시리즈 A), 이미지 빌드 시 단일 APK로 고정됐는지(시리즈 B)"*를 알 필요가 없어, **완전히 동일한 앱 APK 1개**로 두 시리즈를 모두 지원할 수 있음.
 
-### 3.3 향후 플러그인 확장 가능성 (단일 `overlays/` 소스 공유)
-- 시리즈 B용 단일 무조건 RRO APK는 본질적으로 `overlays/`의 계층형 오버레이들(예: `region_overseas` → `region_usa` → `fuel_ev` → `region_usa__fuel_ev`)을 특정 SKU 조합 1개(`LHD + USA + EV`) 기준으로 priority 순으로 미리 병합(flatten)하고 `requiredSystemProperty*`를 제거해 패키징한 APK 1개와 동일함.
-- 따라서 추후 시리즈 B가 확정되더라도 **리소스 원본(`overlays/`)을 중복 관리하지 않고**, 동일 소스에서 시리즈 A(다중 조건부 APK 세트)와 시리즈 B(단일 정적 APK)를 모두 산출하는 방향으로 자연스럽게 확장 가능함.
+### 3.3 단일 `overlays/` 소스에서 시리즈 B 산출 (`packageFlattenedRro<BuildType>`)
+- 시리즈 B용 단일 무조건 RRO APK는 본질적으로 `overlays/`의 계층형 오버레이들(예: `region_overseas` → `region_usa` → `fuel_ev` → `region_usa__fuel_ev`)을 특정 기기의 시스템 프로퍼티 스냅샷 기준으로 priority 순으로 미리 병합(flatten)하고 `requiredSystemProperty*`를 제거해 패키징한 APK 1개와 동일함.
+- 플러그인의 `packageFlattenedRro<BuildType> -Prro.propertiesFile=properties.txt` 태스크로 지원됨 (`adb shell getprop > properties.txt` 출력 `[key]: [value]`와 일반 `key=value` `.prop` 포맷 모두 지원).
+- 이를 통해 **리소스 원본(`overlays/`)을 중복 관리하지 않고**, 동일 소스에서 시리즈 A(다중 조건부 APK 세트)와 시리즈 B(단일 정적 무조건 APK)를 모두 산출할 수 있음.
 

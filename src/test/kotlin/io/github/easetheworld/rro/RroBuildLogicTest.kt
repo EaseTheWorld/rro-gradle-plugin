@@ -1228,4 +1228,91 @@ class RroBuildLogicTest {
             assertTrue("Expected line number ':2:', got: $msg", msg.contains(":2:"))
         }
     }
+
+    @Test
+    fun `parseSystemPropertiesText parses adb getprop output and key=value prop files cleanly`() {
+        val sample = "\uFEFF" + """
+            # Comment line
+            ! Another comment
+            [ro.boot.bootargs]: [console=ttyS0 androidboot.hardware=aaos]
+            [persist.vendor.car.steering]: [RHD]
+            [persist.vendor.car.region]: [USA]
+            [persist.vendor.car.empty]: []
+            unstructured multiline continuation
+            persist.vendor.car.fuel = EV
+            # Later entry overrides earlier one
+            persist.vendor.car.steering=LHD
+        """.trimIndent()
+
+        val parsed = parseSystemPropertiesText(sample)
+        assertEquals("console=ttyS0 androidboot.hardware=aaos", parsed["ro.boot.bootargs"])
+        assertEquals("LHD", parsed["persist.vendor.car.steering"])
+        assertEquals("USA", parsed["persist.vendor.car.region"])
+        assertEquals("EV", parsed["persist.vendor.car.fuel"])
+        assertEquals("", parsed["persist.vendor.car.empty"])
+    }
+
+    @Test
+    fun `resolveFlattenedOverlay orders contributing sources by priority, handles unset keys, and rejects unknown values`() {
+        val overlays = tempFolder.newFolder("overlays_flatten")
+        createOverlayDir(overlays, "region_overseas", "<resources><bool name=\"rro_hipass\">false</bool></resources>")
+        createOverlayDir(overlays, "region_usa", "<resources><string name=\"rro_port\">CCS1</string></resources>")
+        createOverlayDir(overlays, "fuel_electrified", "<resources><bool name=\"rro_regen\">true</bool></resources>")
+        createOverlayDir(overlays, "fuel_ev", "<resources><string name=\"rro_port\">EV-STD</string></resources>")
+        createOverlayDir(overlays, "region_usa__fuel_ev", "<resources><string name=\"rro_port\">NACS</string></resources>")
+
+        val (_, targets) = discoverOverlays(overlays, properties, "com.example.rro")
+
+        // 1. USA + EV with steering unset -> matches region_usa (overseas -> usa), fuel_ev (electrified -> ev), region_usa__fuel_ev
+        val rawProps = parseSystemPropertiesText(
+            """
+            [persist.vendor.car.region]: [USA]
+            [persist.vendor.car.fuel]: [EV]
+            """.trimIndent()
+        )
+        val flat = resolveFlattenedOverlay(properties, targets, rawProps, "com.example.rro", "properties.txt")
+        assertEquals("region_usa__fuel_ev", flat.configSlug)
+        assertEquals("com.example.rro", flat.applicationId)
+        assertEquals(listOf("persist.vendor.car.steering"), flat.unsetPropertyNames)
+        assertEquals(
+            listOf("region_overseas", "region_usa", "fuel_electrified", "fuel_ev", "region_usa__fuel_ev"),
+            flat.orderedSources.map { it.dirName }
+        )
+
+        val mergedOut = tempFolder.newFolder("flattened_merged_res")
+        mergeAndroidResDirs(flat.orderedSources.map { it.resDir }, mergedOut)
+        val scanned = scanAndroidResDir(mergedOut).resources
+        assertEquals("false", scanned[RroResourceKey("bool", "rro_hipass", "")]?.displayValue)
+        assertEquals("true", scanned[RroResourceKey("bool", "rro_regen", "")]?.displayValue)
+        assertEquals("NACS", scanned[RroResourceKey("string", "rro_port", "")]?.displayValue)
+
+        // 2. Base-only config (KOR + GASOLINE + LHD) -> 0 matched targets
+        val baseFlat = resolveFlattenedOverlay(
+            properties,
+            targets,
+            mapOf(
+                "persist.vendor.car.steering" to "LHD",
+                "persist.vendor.car.region" to "KOR",
+                "persist.vendor.car.fuel" to "GASOLINE"
+            ),
+            "com.example.rro"
+        )
+        assertEquals("steering_lhd__region_kor__fuel_gasoline", baseFlat.configSlug)
+        assertTrue(baseFlat.orderedSources.isEmpty())
+
+        // 3. Unknown property value -> fails fast
+        try {
+            resolveFlattenedOverlay(
+                properties,
+                targets,
+                mapOf("persist.vendor.car.region" to "MARS"),
+                "com.example.rro",
+                "bad.txt"
+            )
+            fail("Expected GradleException for unknown property value")
+        } catch (e: GradleException) {
+            assertTrue(e.message!!.contains("[RRO Flatten Error]"))
+            assertTrue(e.message!!.contains("MARS"))
+        }
+    }
 }

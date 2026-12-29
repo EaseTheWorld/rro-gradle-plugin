@@ -5,6 +5,18 @@ import java.io.File
 
 private val safeDirPrefixRegex = Regex("^[a-z][a-z0-9_]*$")
 private val safeTokenRegex = Regex("^[a-z0-9_]+$")
+private val getpropLineRegex = Regex("^\\[([^\\]]+)]:\\s*\\[(.*)]$")
+internal const val DEFAULT_FLATTENED_PRIORITY = 1000
+
+internal data class FlattenedRroSpec(
+    val configSlug: String,
+    val applicationId: String,
+    val priority: Int,
+    val matchedTargets: List<RroTargetSpec>,
+    val orderedSources: List<RroSourceDirSpec>,
+    val resolvedProperties: Map<String, String>,
+    val unsetPropertyNames: List<String>
+)
 
 /**
  * Validates declared [RequiredSystemProperty] schemas, values, and named groups.
@@ -306,4 +318,97 @@ internal fun discoverOverlays(
     }.sortedWith(compareBy<RroTargetSpec> { it.priority }.thenBy { it.targetName })
 
     return RroDiscoveryResult(sourceSpecs, targetSpecs)
+}
+
+/**
+ * Parses Android `adb shell getprop` output (`[key]: [value]`) and/or standard
+ * `.prop` / `key=value` lines, ignoring blank lines, `#`/`!` comments, and unrelated
+ * multiline output. Later occurrences of the same key overwrite earlier ones.
+ */
+internal fun parseSystemPropertiesText(content: String): Map<String, String> {
+    val result = linkedMapOf<String, String>()
+    val cleaned = content.removePrefix("\uFEFF")
+    for (rawLine in cleaned.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith("#") || line.startsWith("!")) continue
+        val getpropMatch = getpropLineRegex.matchEntire(line)
+        if (getpropMatch != null) {
+            val key = getpropMatch.groupValues[1].trim()
+            val value = getpropMatch.groupValues[2].trim()
+            if (key.isNotEmpty()) result[key] = value
+            continue
+        }
+        val eqIdx = line.indexOf('=')
+        if (eqIdx > 0) {
+            val key = line.substring(0, eqIdx).trim()
+            val value = line.substring(eqIdx + 1).trim()
+            if (key.isNotEmpty()) result[key] = value
+        }
+    }
+    return result
+}
+
+/**
+ * Resolves a concrete device property snapshot (from `properties.txt` / `adb shell getprop`)
+ * against the declared [properties] schema and discovered [targetSpecs], returning the
+ * priority-ordered contributing overlays to merge into a single unconditional static RRO APK.
+ */
+internal fun resolveFlattenedOverlay(
+    properties: List<RequiredSystemProperty>,
+    targetSpecs: List<RroTargetSpec>,
+    rawSystemProperties: Map<String, String>,
+    rroBasePackage: String,
+    sourceLabel: String = "properties file"
+): FlattenedRroSpec {
+    val errors = mutableListOf<String>()
+    val resolvedConditions = mutableListOf<RroCondition>()
+    val resolvedByPrefix = linkedMapOf<String, RroValueSpec>()
+    val resolvedDisplay = linkedMapOf<String, String>()
+    val unsetNames = mutableListOf<String>()
+
+    for (prop in properties) {
+        val rawValue = rawSystemProperties[prop.name]?.trim().orEmpty()
+        if (rawValue.isEmpty()) {
+            unsetNames += prop.name
+            continue
+        }
+        val matchedValue = prop.values.firstOrNull { it.propertyValue == rawValue }
+        if (matchedValue == null) {
+            errors += "[RRO Flatten Error] Unknown value '$rawValue' for property '${prop.name}' in $sourceLabel. " +
+                "Allowed values: ${prop.values.map { it.propertyValue }}"
+        } else {
+            resolvedConditions += RroCondition(prop, matchedValue)
+            resolvedByPrefix[prop.dirPrefix] = matchedValue
+            resolvedDisplay[prop.name] = matchedValue.propertyValue
+        }
+    }
+
+    if (errors.isNotEmpty()) {
+        if (errors.size == 1) throw GradleException(errors.single())
+        throw GradleException(
+            "RRO flatten property resolution failed with ${errors.size} error(s):\n" +
+                errors.joinToString("\n") { "  - $it" }
+        )
+    }
+
+    val matchedTargets = targetSpecs
+        .filter { spec -> spec.conditions.all { cond -> resolvedByPrefix[cond.property.dirPrefix] == cond.value } }
+        .sortedWith(compareBy<RroTargetSpec> { it.priority }.thenBy { it.targetName })
+
+    val orderedSources = matchedTargets.flatMap { it.sources }
+    val configSlug = if (resolvedConditions.isNotEmpty()) {
+        canonicalTargetName(resolvedConditions)
+    } else {
+        "base"
+    }
+
+    return FlattenedRroSpec(
+        configSlug = configSlug,
+        applicationId = rroBasePackage,
+        priority = DEFAULT_FLATTENED_PRIORITY,
+        matchedTargets = matchedTargets,
+        orderedSources = orderedSources,
+        resolvedProperties = resolvedDisplay,
+        unsetPropertyNames = unsetNames
+    )
 }

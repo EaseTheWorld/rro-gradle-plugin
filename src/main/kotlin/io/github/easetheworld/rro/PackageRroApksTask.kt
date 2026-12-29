@@ -70,8 +70,14 @@ abstract class PackageRroApksTask : DefaultTask() {
             compareBy<RroApkInput> { it.priority.get() }.thenBy { it.targetName.get() }
         )
 
+        val isFlattened = sortedInputs.size == 1 && sortedInputs.single().layer.get() == 0
+        val title = if (isFlattened) {
+            " Packaged Flattened Unconditional Static RRO APK (${buildTypeName.get()}) -> ${destDir.path}"
+        } else {
+            " Packaged Conditional Static RRO APKs (${buildTypeName.get()}) -> ${destDir.path}"
+        }
         logger.lifecycle("==========================================================================")
-        logger.lifecycle(" Packaged Conditional Static RRO APKs (${buildTypeName.get()}) -> ${destDir.path}")
+        logger.lifecycle(title)
         logger.lifecycle("==========================================================================")
 
         for (input in sortedInputs) {
@@ -91,11 +97,23 @@ abstract class PackageRroApksTask : DefaultTask() {
 
             val sizeKb = "%.1f KB".format(destApk.length() / 1024.0)
             val sources = input.sourceDirNames.get()
-            val sourcesTag = if (sources.size > 1) " [merged: ${sources.joinToString("+")}]" else ""
-            logger.lifecycle(
-                "  [L${input.layer.get()} | p=${input.priority.get()}] ${destApk.name.padEnd(36)} " +
-                    "($sizeKb)  ${input.requiredPropNames.get()} == ${input.requiredPropValues.get()}$sourcesTag"
-            )
+            if (input.layer.get() == 0) {
+                val sourcesTag = if (sources.isEmpty()) {
+                    " [base only: 0 overlays matched]"
+                } else {
+                    " [flattened: ${sources.joinToString(" -> ")}]"
+                }
+                logger.lifecycle(
+                    "  [FLAT | p=${input.priority.get()}] ${destApk.name.padEnd(36)} " +
+                        "($sizeKb)  unconditional$sourcesTag"
+                )
+            } else {
+                val sourcesTag = if (sources.size > 1) " [merged: ${sources.joinToString("+")}]" else ""
+                logger.lifecycle(
+                    "  [L${input.layer.get()} | p=${input.priority.get()}] ${destApk.name.padEnd(36)} " +
+                        "($sizeKb)  ${input.requiredPropNames.get()} == ${input.requiredPropValues.get()}$sourcesTag"
+                )
+            }
         }
         logger.lifecycle("==========================================================================")
     }

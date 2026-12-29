@@ -224,10 +224,11 @@ class RroOverlayPluginFunctionalTest {
             .withArguments(tasks + "--stacktrace")
             .build()
 
-        assertEquals(TaskOutcome.SUCCESS, firstRun.task(":verifyRroOverlays")?.outcome)
+        val okOutcomes = setOf(TaskOutcome.SUCCESS, TaskOutcome.FROM_CACHE)
+        assertTrue(firstRun.task(":verifyRroOverlays")?.outcome in okOutcomes)
         assertEquals(TaskOutcome.SUCCESS, firstRun.task(":packageAllRrosDebug")?.outcome)
-        assertEquals(TaskOutcome.SUCCESS, firstRun.task(":generateRroMatrixReport")?.outcome)
-        assertEquals(TaskOutcome.SUCCESS, firstRun.task(":generateOverlayConfig")?.outcome)
+        assertTrue(firstRun.task(":generateRroMatrixReport")?.outcome in okOutcomes)
+        assertTrue(firstRun.task(":generateOverlayConfig")?.outcome in okOutcomes)
         assertTrue(
             "Expected Built-in Kotlin to stay disabled (no compile*Kotlin tasks), got tasks: ${firstRun.tasks.map { it.path }}",
             firstRun.tasks.none { it.path.contains("Kotlin") }
@@ -383,14 +384,142 @@ class RroOverlayPluginFunctionalTest {
             .withArguments("packageAllRrosDebug", "generateRroMatrixReport", "generateOverlayConfig", "check", "--stacktrace")
             .build()
 
-        assertEquals(TaskOutcome.SUCCESS, result.task(":verifyRroOverlays")?.outcome)
+        val okOutcomes = setOf(TaskOutcome.SUCCESS, TaskOutcome.FROM_CACHE)
+        assertTrue(result.task(":verifyRroOverlays")?.outcome in okOutcomes)
         assertEquals(TaskOutcome.SUCCESS, result.task(":packageAllRrosDebug")?.outcome)
+        val verifyMarker = File(projectDir, "build/reports/rro/verify.ok").readText()
         assertTrue(
-            "Expected skipped base parity note in log, got:\n${result.output}",
-            result.output.contains("base parity checks skipped")
+            "Expected skipped base parity note in verify.ok, got:\n$verifyMarker",
+            verifyMarker.contains("base parity checks skipped")
         )
         assertTrue(File(projectDir, "build/outputs/rro/debug/FrameworkRro_drive_mode_sport.apk").isFile)
         assertTrue(File(projectDir, "build/reports/rro/rro-matrix.md").readText().contains("_(base)_"))
         assertTrue(File(projectDir, "build/outputs/rro/aosp/config.xml").readText().contains("""package="com.oem.rro.framework.drive_mode_sport""""))
+    }
+
+    @Test
+    fun `packageFlattenedRro builds single unconditional APK from getprop and key=value properties files for zero and custom manifests`() {
+        val sdkDir = resolveAndroidSdkDir()
+        Assume.assumeNotNull("Skipping TestKit Android build: Android SDK not found", sdkDir)
+        val compileSdk = resolveInstalledCompileSdk(sdkDir!!)
+
+        // 1. Zero-manifest project with `adb shell getprop` style properties.txt
+        val zeroDir = tempFolder.newFolder("rro-flatten-zero")
+        writeBaseProjectScaffold(zeroDir, sdkDir, compileSdk, includeCustomManifest = false)
+
+        // Running packageFlattenedRroDebug without -Prro.propertiesFile fails with clear guidance
+        val missingPropFail = GradleRunner.create()
+            .withProjectDir(zeroDir)
+            .withPluginClasspath()
+            .withArguments("packageFlattenedRroDebug")
+            .buildAndFail()
+        assertTrue(
+            "Expected [RRO Flatten Error] hint, got:\n${missingPropFail.output}",
+            missingPropFail.output.contains("[RRO Flatten Error]") && missingPropFail.output.contains("rro.propertiesFile")
+        )
+
+        val getpropFile = File(zeroDir, "properties.txt").apply {
+            writeText(
+                "\uFEFF" + """
+                [ro.build.version.release]: [16]
+                [persist.vendor.car.region]: [USA]
+                [persist.vendor.car.fuel]: [EV]
+                """.trimIndent() + "\n"
+            )
+        }
+
+        val flatRun = GradleRunner.create()
+            .withProjectDir(zeroDir)
+            .withPluginClasspath()
+            .withArguments("packageFlattenedRroDebug", "generateOverlayConfig", "-Prro.propertiesFile=properties.txt", "--stacktrace")
+            .build()
+
+        val okOutcomes = setOf(TaskOutcome.SUCCESS, TaskOutcome.FROM_CACHE)
+        assertTrue(flatRun.task(":verifyRroOverlays")?.outcome in okOutcomes)
+        assertEquals(TaskOutcome.SUCCESS, flatRun.task(":packageFlattenedRroDebug")?.outcome)
+        assertTrue(flatRun.task(":generateOverlayConfig")?.outcome in okOutcomes)
+
+        val flatApk = File(zeroDir, "build/outputs/rro/flattened/debug/SampleRro_region_usa__fuel_ev.apk")
+        assertTrue("Expected flattened APK at ${flatApk.path}", flatApk.isFile && flatApk.length() > 0L)
+
+        // Verify merged res contains both region_overseas (rro_hipass=false) and L2 winner (rro_port=NACS)
+        val mergedValues = File(zeroDir, "build/generated/res/mergeRroResFlattenedDebug/values/rro_merged_values.xml")
+        assertTrue("Expected merged values XML at ${mergedValues.path}", mergedValues.isFile)
+        val mergedXmlText = mergedValues.readText()
+        assertTrue("Expected rro_hipass=false from region_overseas, got:\n$mergedXmlText", mergedXmlText.contains("rro_hipass") && mergedXmlText.contains("false"))
+        assertTrue("Expected rro_port=NACS from region_usa__fuel_ev, got:\n$mergedXmlText", mergedXmlText.contains("NACS"))
+
+        // Verify merged manifest is unconditional (no requiredSystemProperty*)
+        val zeroMergedManifest = zeroDir.walkTopDown()
+            .firstOrNull { it.isFile && it.name == "AndroidManifest.xml" && it.path.contains("merged_manifests") }
+        assertTrue("Expected merged AndroidManifest.xml", zeroMergedManifest != null)
+        val zeroManifestText = zeroMergedManifest!!.readText()
+        assertTrue(zeroManifestText.contains("""android:targetPackage="com.example.targetapp""""))
+        assertTrue(zeroManifestText.contains("""android:isStatic="true""""))
+        assertTrue(
+            "Unconditional flattened manifest must NOT contain requiredSystemPropertyName:\n$zeroManifestText",
+            !zeroManifestText.contains("requiredSystemPropertyName")
+        )
+
+        val flatConfigXml = File(zeroDir, "build/outputs/rro/flattened/aosp/config.xml").readText()
+        assertTrue(flatConfigXml.contains("""package="com.example.targetapp.rro""""))
+        assertTrue(flatConfigXml.contains("unconditional"))
+
+        // Re-running with unchanged properties.txt reuses Configuration Cache
+        val ccReuseRun = GradleRunner.create()
+            .withProjectDir(zeroDir)
+            .withPluginClasspath()
+            .withArguments("packageFlattenedRroDebug", "generateOverlayConfig", "-Prro.propertiesFile=properties.txt")
+            .build()
+        assertTrue("Expected Configuration Cache reuse, got:\n${ccReuseRun.output}", ccReuseRun.output.contains("Reusing configuration cache"))
+
+        // Updating properties.txt content to base-only SKU (KOR + GASOLINE) invalidates CC and cleans stale APK
+        getpropFile.writeText(
+            """
+            [persist.vendor.car.region]: [KOR]
+            [persist.vendor.car.fuel]: [GASOLINE]
+            """.trimIndent() + "\n"
+        )
+        val baseOnlyRun = GradleRunner.create()
+            .withProjectDir(zeroDir)
+            .withPluginClasspath()
+            .withArguments("packageFlattenedRroDebug", "-Prro.propertiesFile=properties.txt")
+            .build()
+        assertEquals(TaskOutcome.SUCCESS, baseOnlyRun.task(":packageFlattenedRroDebug")?.outcome)
+        assertTrue(!flatApk.exists())
+        assertTrue(File(zeroDir, "build/outputs/rro/flattened/debug/SampleRro_region_kor__fuel_gasoline.apk").isFile)
+
+        // 2. Custom src/main/AndroidManifest.xml project with key=value .prop file -> tools:node="replace" strips requiredSystemProperty*
+        val customDir = tempFolder.newFolder("rro-flatten-custom")
+        writeBaseProjectScaffold(customDir, sdkDir, compileSdk, includeCustomManifest = true)
+        File(customDir, "device.prop").writeText(
+            """
+            # Series B build properties
+            persist.vendor.car.region=EUR
+            persist.vendor.car.fuel=GASOLINE
+            """.trimIndent() + "\n"
+        )
+        val customRun = GradleRunner.create()
+            .withProjectDir(customDir)
+            .withPluginClasspath()
+            .withArguments("packageFlattenedRroDebug", "-Prro.propertiesFile=device.prop", "--stacktrace")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, customRun.task(":packageFlattenedRroDebug")?.outcome)
+        assertTrue(File(customDir, "build/outputs/rro/flattened/debug/SampleRro_region_eur__fuel_gasoline.apk").isFile)
+        val customMergedManifest = customDir.walkTopDown()
+            .firstOrNull { it.isFile && it.name == "AndroidManifest.xml" && it.path.contains("merged_manifests") }
+        assertTrue("Expected merged AndroidManifest.xml for custom manifest project", customMergedManifest != null)
+        val customManifestText = customMergedManifest!!.readText()
+        assertTrue(customManifestText.contains("""android:targetPackage="com.example.targetapp""""))
+        assertEquals(
+            "Expected exactly 1 <overlay> element in flattened manifest:\n$customManifestText",
+            1,
+            Regex("<overlay\\b").findAll(customManifestText).count()
+        )
+        assertTrue(
+            "Custom manifest flattened build must strip requiredSystemPropertyName:\n$customManifestText",
+            !customManifestText.contains("requiredSystemPropertyName")
+        )
     }
 }

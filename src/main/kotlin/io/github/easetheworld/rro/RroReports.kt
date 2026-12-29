@@ -128,9 +128,12 @@ internal fun writeOverlayConfigEntries(
         appendLine("<!-- Order determines precedence in Android 11+ OverlayConfig (bottom = highest priority) -->")
         appendLine("<config>")
         for (entry in sorted) {
-            val comment = sanitizeXmlComment(
+            val commentText = if (entry.layer == 0) {
+                "Flattened | priority=${entry.priority} | unconditional (${entry.targetName})"
+            } else {
                 "Layer ${entry.layer} | priority=${entry.priority} | ${entry.requiredPropNames} == ${entry.requiredPropValues}"
-            )
+            }
+            val comment = sanitizeXmlComment(commentText)
             appendLine("    <!-- $comment -->")
             appendLine("    <overlay package=\"${escapeXmlAttr(entry.applicationId)}\" mutable=\"false\" enabled=\"true\" />")
         }

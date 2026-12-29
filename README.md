@@ -208,9 +208,26 @@ flowchart LR
 | :--- | :--- |
 | `verifyRroOverlays` | Runs all 11 static checks (wired into `preBuild` and `check`). |
 | `packageAllRrosDebug` | Builds and collects all concrete debug RRO APKs into `build/outputs/rro/debug/`. |
-| `packageAllRrosRelease` | Builds and collects all concrete release RRO APKs into `build/outputs/rro/release/`. |
-| `generateRroMatrixReport` | Simulates all property combinations and writes `build/reports/rro/rro-matrix.md`. |
-| `generateOverlayConfig` | Writes priority-ordered Android 11–17+ `OverlayConfig` to `build/outputs/rro/aosp/config.xml`. |
+| `packageAllRrosRelease` | Builds and collects all concrete release RRO APKs into `build/outputs/rro/release/`. *(Custom buildTypes such as `staging` also get `packageAllRros<BuildType>` automatically.)* |
+| `packageFlattenedRroDebug` / `Release` | Flattens all matching overlays for a target device's `-Prro.propertiesFile=<path>` into a single unconditional static RRO APK under `build/outputs/rro/flattened/<buildType>/`. |
+| `generateRroMatrixReport` | Simulates all active property combinations and writes `build/reports/rro/rro-matrix.md`. |
+| `generateOverlayConfig` | Writes priority-ordered Android 11–17+ `OverlayConfig` to `build/outputs/rro/aosp/config.xml` (or `build/outputs/rro/flattened/aosp/config.xml` in flattened mode). |
+
+### Flattened Single Unconditional RRO APK (Dedicated-Image Mode)
+
+For dedicated vehicle/SKU images that ship a **single unconditional static RRO APK** (without `requiredSystemProperty*`) instead of a conditional APK set, pass a properties snapshot file via `-Prro.propertiesFile`:
+
+```bash
+# Capture directly from a device (supports both `[key]: [value]` getprop output and `key=value` .prop files)
+adb shell getprop > properties.txt
+
+./gradlew :rro-settings:packageFlattenedRroRelease \
+  -Prro.propertiesFile=properties.txt
+```
+
+- Matches against the declared Android system property keys (e.g. `persist.vendor.car.region`, not folder aliases) and merges all matching overlays in priority order (L1 → L2 → L3, broad → specific).
+- Strips `android:requiredSystemPropertyName` / `Value` from the packaged manifest (works with both auto-generated and custom `src/main/AndroidManifest.xml`).
+- Outputs a single APK (`build/outputs/rro/flattened/release/<apkNamePrefix>_<configSlug>.apk`) and single-entry `OverlayConfig` (`generateOverlayConfig`).
 
 ### Platform Signing (Release)
 
